@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+providers.json
+logs.json
+*.log
+*.pem
+*.key
+.DS_Store
+coverage/
