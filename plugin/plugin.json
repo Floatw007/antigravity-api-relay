@@ -1,10 +1,10 @@
 {
   "name": "api-relay",
   "displayName": "API中转站",
-  "version": "1.0.0",
+  "version": "1.6.1",
   "author": "Floatw007",
   "repository": "https://github.com/Floatw007/antigravity-api-relay",
-  "description": "Visual manager and multi-protocol router for third-party API relay stations (OpenAI Chat, Responses, Anthropic, Gemini) with model aliases and free invocation from Antigravity chats.",
+  "description": "Visual manager and multi-protocol router for third-party API relay stations (OpenAI Chat, Responses, Anthropic, Gemini).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 API中转站 管理面板配置或测试中转站",

@@ -1,21 +1,83 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  calculateCost,
+  DEFAULT_BILLING_MULTIPLIER,
+  DEFAULT_USD_TO_CNY_RATE,
+  resolveModelPrice,
+} from './pricing.js';
 import type {
   CallLogEntry,
   ModelAlias,
+  ModelPrice,
   ModelRelayProvider,
+  ModelRoute,
   ModelStateSnapshot,
+  ModelUsageBucket,
+  QuotaSnapshot,
   RelayProvider,
   RelayStoreData,
   SaveProviderInput,
   UiRelayProvider,
   UiStateSnapshot,
+  UsageBucket,
+  UsageStatsSnapshot,
 } from './types.js';
 
-const MAX_LOGS = 100;
+const MAX_LOGS = 200;
+const MAX_DAYS = 90;
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const SENSITIVE_HEADER_RE = /auth|key|token|secret/i;
+
+interface StoredUsageModelEntry extends UsageBucket {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+}
+
+interface StoredUsageStats {
+  version: 1;
+  total: UsageBucket;
+  byDay: Record<string, UsageBucket>;
+  byProvider: Record<string, UsageBucket>;
+  byModel: Record<string, StoredUsageModelEntry>;
+}
+
+export function emptyUsageBucket(): UsageBucket {
+  return {
+    requests: 0,
+    successRequests: 0,
+    errorRequests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    officialUsd: 0,
+    billedUsd: 0,
+    billedCny: 0,
+  };
+}
+
+function addToBucket(target: UsageBucket, delta: Partial<UsageBucket>): void {
+  target.requests += delta.requests ?? 0;
+  target.successRequests += delta.successRequests ?? 0;
+  target.errorRequests += delta.errorRequests ?? 0;
+  target.promptTokens += delta.promptTokens ?? 0;
+  target.completionTokens += delta.completionTokens ?? 0;
+  target.totalTokens += delta.totalTokens ?? 0;
+  target.officialUsd += delta.officialUsd ?? 0;
+  target.billedUsd += delta.billedUsd ?? 0;
+  target.billedCny += delta.billedCny ?? 0;
+}
+
+function localDateKey(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  if (!Number.isFinite(d.getTime())) return new Date().toISOString().slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 export function maskSecret(secret?: string): string {
   const s = (secret ?? '').trim();
@@ -66,7 +128,6 @@ function mergeExtraHeaders(
     const key = k.trim();
     const val = v.trim();
     if (!key) continue;
-    // Preserve original secret header value if UI submitted the masked placeholder unchanged
     if (existing && SENSITIVE_HEADER_RE.test(key) && val.includes('••••') && existing[key]) {
       cleaned[key] = existing[key];
     } else if (val) {
@@ -76,7 +137,64 @@ function mergeExtraHeaders(
   return Object.keys(cleaned).length > 0 ? cleaned : undefined;
 }
 
-export function sanitizeProviderForUi(p: RelayProvider): UiRelayProvider {
+function positiveOrDefault(val: number | undefined, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+function projectQuotaForProvider(p: RelayProvider, localBilledUsd: number): QuotaSnapshot | undefined {
+  const rate = positiveOrDefault(p.usdToCnyRate, DEFAULT_USD_TO_CNY_RATE);
+  if (p.lastQuota && !p.lastQuota.error) {
+    if (p.lastQuota.source === 'manual' && p.manualQuotaUsd !== undefined) {
+      const totalUsd = Math.max(0, p.manualQuotaUsd);
+      const usedUsd = Math.max(0, localBilledUsd);
+      const remainingUsd = Math.max(0, totalUsd - usedUsd);
+      return {
+        ...p.lastQuota,
+        totalUsd,
+        usedUsd,
+        remainingUsd,
+        totalCny: totalUsd * rate,
+        usedCny: usedUsd * rate,
+        remainingCny: remainingUsd * rate,
+      };
+    }
+    // Keep remote quota fields in sync with current usdToCnyRate
+    const next: QuotaSnapshot = { ...p.lastQuota };
+    if (next.currency === 'USD') {
+      if (next.totalUsd !== undefined) next.totalCny = next.totalUsd * rate;
+      if (next.usedUsd !== undefined) next.usedCny = next.usedUsd * rate;
+      if (next.remainingUsd !== undefined) next.remainingCny = next.remainingUsd * rate;
+    } else {
+      if (next.totalCny !== undefined) next.totalUsd = next.totalCny / rate;
+      if (next.usedCny !== undefined) next.usedUsd = next.usedCny / rate;
+      if (next.remainingCny !== undefined) next.remainingUsd = next.remainingCny / rate;
+    }
+    return next;
+  }
+
+  if (p.manualQuotaUsd !== undefined && Number.isFinite(p.manualQuotaUsd)) {
+    const totalUsd = Math.max(0, p.manualQuotaUsd);
+    const usedUsd = Math.max(0, localBilledUsd);
+    const remainingUsd = Math.max(0, totalUsd - usedUsd);
+    return {
+      source: 'manual',
+      fetchedAt: p.updatedAt,
+      unlimited: false,
+      currency: 'USD',
+      totalUsd,
+      usedUsd,
+      remainingUsd,
+      totalCny: totalUsd * rate,
+      usedCny: usedUsd * rate,
+      remainingCny: remainingUsd * rate,
+      note: '基于手动初始额度减去本插件累计折算费用',
+    };
+  }
+
+  return p.lastQuota;
+}
+
+export function sanitizeProviderForUi(p: RelayProvider, localBilledUsd = 0): UiRelayProvider {
   const allModels = dedupeModels([...p.manualModels, ...p.cachedModels]);
   let hasKey = false;
   let masked = '未配置';
@@ -100,11 +218,21 @@ export function sanitizeProviderForUi(p: RelayProvider): UiRelayProvider {
     hasKey,
     maskedKey: masked,
     defaultModel: p.defaultModel,
+    groupTag: p.groupTag,
+    accountGroup: p.accountGroup,
     extraHeaders: maskExtraHeaders(p.extraHeaders),
     enabled: p.enabled,
     cachedModels: [...p.cachedModels],
     manualModels: [...p.manualModels],
     allModels,
+    billingMode: p.billingMode ?? 'auto',
+    billingMultiplier: positiveOrDefault(p.billingMultiplier, DEFAULT_BILLING_MULTIPLIER),
+    usdToCnyRate: positiveOrDefault(p.usdToCnyRate, DEFAULT_USD_TO_CNY_RATE),
+    quotaPerUsd: positiveOrDefault(p.quotaPerUsd, 500_000),
+    manualQuotaUsd: p.manualQuotaUsd,
+    modelPricing: p.modelPricing ? { ...p.modelPricing } : undefined,
+    modelRoutes: p.modelRoutes ? { ...p.modelRoutes } : undefined,
+    lastQuota: projectQuotaForProvider(p, localBilledUsd),
     lastTestAt: p.lastTestAt,
     lastLatencyMs: p.lastLatencyMs,
     lastStatus: p.lastStatus,
@@ -114,15 +242,20 @@ export function sanitizeProviderForUi(p: RelayProvider): UiRelayProvider {
   };
 }
 
-export function sanitizeProviderForModel(p: RelayProvider): ModelRelayProvider {
+export function sanitizeProviderForModel(p: RelayProvider, localBilledUsd = 0): ModelRelayProvider {
   const allModels = dedupeModels([...p.manualModels, ...p.cachedModels]);
   return {
     id: p.id,
     name: p.name,
     protocol: p.protocol,
     defaultModel: p.defaultModel,
+    groupTag: p.groupTag,
+    accountGroup: p.accountGroup,
     enabled: p.enabled,
     modelCount: allModels.length,
+    billingMultiplier: positiveOrDefault(p.billingMultiplier, DEFAULT_BILLING_MULTIPLIER),
+    usdToCnyRate: positiveOrDefault(p.usdToCnyRate, DEFAULT_USD_TO_CNY_RATE),
+    lastQuota: projectQuotaForProvider(p, localBilledUsd),
     lastStatus: p.lastStatus,
     lastLatencyMs: p.lastLatencyMs,
   };
@@ -131,13 +264,24 @@ export function sanitizeProviderForModel(p: RelayProvider): ModelRelayProvider {
 export class RelayStore {
   private readonly dataDir: string;
   private readonly providersPath: string;
+  private readonly publicCatalogPath: string;
   private readonly logsPath: string;
+  private readonly usagePath: string;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
     this.providersPath = path.join(dataDir, 'providers.json');
+    this.publicCatalogPath = path.join(dataDir, 'public-catalog.json');
     this.logsPath = path.join(dataDir, 'logs.json');
+    this.usagePath = path.join(dataDir, 'usage-stats.json');
     this.ensureDir();
+    if (fs.existsSync(this.providersPath) && !fs.existsSync(this.publicCatalogPath)) {
+      try {
+        this.writePublicCatalog(this.readData());
+      } catch {
+        // Ignore backfill errors on startup
+      }
+    }
   }
 
   private ensureDir(): void {
@@ -171,8 +315,35 @@ export class RelayStore {
     };
   }
 
+  private writePublicCatalog(data: RelayStoreData): void {
+    const providers = data.providers
+      .filter((p) => p.enabled !== false)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        protocol: p.protocol,
+        defaultModel: p.defaultModel,
+        groupTag: p.groupTag,
+        models: dedupeModels([...p.manualModels, ...p.cachedModels]),
+      }));
+    const catalog = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      defaultProviderId: data.defaultProviderId,
+      providers,
+      aliases: data.aliases.map((a) => ({
+        alias: a.alias,
+        providerId: a.providerId,
+        modelId: a.modelId,
+        description: a.description,
+      })),
+    };
+    this.atomicWriteJson(this.publicCatalogPath, catalog);
+  }
+
   private writeData(data: RelayStoreData): void {
     this.atomicWriteJson(this.providersPath, data);
+    this.writePublicCatalog(data);
   }
 
   private readLogs(): CallLogEntry[] {
@@ -187,22 +358,168 @@ export class RelayStore {
     this.atomicWriteJson(this.logsPath, logs.slice(0, MAX_LOGS));
   }
 
+  private readUsageRaw(): StoredUsageStats {
+    if (fs.existsSync(this.usagePath)) {
+      const raw = fs.readFileSync(this.usagePath, 'utf8').trim();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<StoredUsageStats>;
+        return {
+          version: 1,
+          total: parsed.total ? { ...emptyUsageBucket(), ...parsed.total } : emptyUsageBucket(),
+          byDay: parsed.byDay && typeof parsed.byDay === 'object' ? parsed.byDay : {},
+          byProvider: parsed.byProvider && typeof parsed.byProvider === 'object' ? parsed.byProvider : {},
+          byModel: parsed.byModel && typeof parsed.byModel === 'object' ? parsed.byModel : {},
+        };
+      }
+    }
+
+    // Backfill from existing logs.json once when upgrading from v1.0.0
+    const stats: StoredUsageStats = {
+      version: 1,
+      total: emptyUsageBucket(),
+      byDay: {},
+      byProvider: {},
+      byModel: {},
+    };
+    const logs = this.readLogs();
+    if (logs.length > 0) {
+      const data = this.readData();
+      const provMap = new Map(data.providers.map((p) => [p.id, p]));
+      for (const log of logs) {
+        if (log.source === 'test') continue;
+        const p = provMap.get(log.providerId);
+        const cost =
+          log.billedUsd !== undefined && log.billedCny !== undefined
+            ? {
+                officialUsd: log.officialUsd ?? 0,
+                billedUsd: log.billedUsd,
+                billedCny: log.billedCny,
+              }
+            : calculateCost({
+                modelId: log.modelId,
+                promptTokens: log.promptTokens,
+                completionTokens: log.completionTokens,
+                totalTokens: log.totalTokens,
+                billingMultiplier: p?.billingMultiplier,
+                usdToCnyRate: p?.usdToCnyRate,
+                customPricing: p?.modelPricing,
+              });
+
+        const inTok = log.promptTokens ?? 0;
+        const outTok = log.completionTokens ?? 0;
+        const totTok = log.totalTokens ?? inTok + outTok;
+
+        const delta: UsageBucket = {
+          requests: 1,
+          successRequests: log.status === 'ok' ? 1 : 0,
+          errorRequests: log.status === 'error' ? 1 : 0,
+          promptTokens: inTok,
+          completionTokens: outTok,
+          totalTokens: totTok,
+          officialUsd: cost.officialUsd,
+          billedUsd: cost.billedUsd,
+          billedCny: cost.billedCny,
+        };
+        this.applyDeltaToStats(stats, log.providerId, log.providerName, log.modelId, localDateKey(log.timestamp), delta);
+      }
+      this.writeUsageRaw(stats);
+    }
+    return stats;
+  }
+
+  private applyDeltaToStats(
+    stats: StoredUsageStats,
+    providerId: string,
+    providerName: string,
+    modelId: string,
+    dayKey: string,
+    delta: UsageBucket,
+  ): void {
+    addToBucket(stats.total, delta);
+
+    if (!stats.byDay[dayKey]) stats.byDay[dayKey] = emptyUsageBucket();
+    addToBucket(stats.byDay[dayKey], delta);
+
+    // Prune older days beyond MAX_DAYS
+    const dayKeys = Object.keys(stats.byDay).sort();
+    while (dayKeys.length > MAX_DAYS) {
+      const oldest = dayKeys.shift();
+      if (oldest) delete stats.byDay[oldest];
+    }
+
+    if (!stats.byProvider[providerId]) stats.byProvider[providerId] = emptyUsageBucket();
+    addToBucket(stats.byProvider[providerId], delta);
+
+    const modelKey = `${providerId}::${modelId}`;
+    if (!stats.byModel[modelKey]) {
+      stats.byModel[modelKey] = {
+        ...emptyUsageBucket(),
+        providerId,
+        providerName,
+        modelId,
+      };
+    } else {
+      stats.byModel[modelKey].providerName = providerName;
+    }
+    addToBucket(stats.byModel[modelKey], delta);
+  }
+
+  private writeUsageRaw(stats: StoredUsageStats): void {
+    this.atomicWriteJson(this.usagePath, stats);
+  }
+
+  getUsageSnapshot(): UsageStatsSnapshot {
+    const data = this.readData();
+    const stats = this.readUsageRaw();
+    const provMap = new Map(data.providers.map((p) => [p.id, p]));
+    const todayDate = localDateKey();
+    const today = stats.byDay[todayDate] ? { ...stats.byDay[todayDate] } : emptyUsageBucket();
+
+    const byModel: ModelUsageBucket[] = Object.values(stats.byModel)
+      .map((entry) => {
+        const p = provMap.get(entry.providerId);
+        const unitPrice = resolveModelPrice(entry.modelId, p?.modelPricing);
+        return {
+          ...entry,
+          providerName: p?.name ?? entry.providerName,
+          unitPrice,
+        };
+      })
+      .sort((a, b) => b.billedUsd - a.billedUsd || b.totalTokens - a.totalTokens);
+
+    return {
+      total: { ...stats.total },
+      today,
+      todayDate,
+      byDay: { ...stats.byDay },
+      byProvider: { ...stats.byProvider },
+      byModel,
+    };
+  }
+
   getStateForUi(): UiStateSnapshot {
     const data = this.readData();
     const logs = this.readLogs();
+    const usage = this.getUsageSnapshot();
     return {
       defaultProviderId: data.defaultProviderId,
-      providers: data.providers.map(sanitizeProviderForUi),
+      providers: data.providers.map((p) =>
+        sanitizeProviderForUi(p, usage.byProvider[p.id]?.billedUsd ?? 0),
+      ),
       aliases: [...data.aliases],
       logs,
+      usage,
     };
   }
 
   getStateForModel(): ModelStateSnapshot {
     const data = this.readData();
+    const usage = this.getUsageSnapshot();
     return {
       defaultProviderId: data.defaultProviderId,
-      providers: data.providers.filter((p) => p.enabled).map(sanitizeProviderForModel),
+      providers: data.providers
+        .filter((p) => p.enabled)
+        .map((p) => sanitizeProviderForModel(p, usage.byProvider[p.id]?.billedUsd ?? 0)),
       aliases: [...data.aliases],
     };
   }
@@ -210,6 +527,11 @@ export class RelayStore {
   getProviderRaw(id: string): RelayProvider | undefined {
     const data = this.readData();
     return data.providers.find((p) => p.id === id);
+  }
+
+  getProviderBilledUsd(id: string): number {
+    const stats = this.readUsageRaw();
+    return stats.byProvider[id]?.billedUsd ?? 0;
   }
 
   getModelsForProvider(id: string): string[] {
@@ -269,6 +591,22 @@ export class RelayStore {
         ? dedupeModels(input.manualModels)
         : existing?.manualModels ?? [];
 
+    let manualQuotaUsd = existing?.manualQuotaUsd;
+    if (input.manualQuotaUsd === null) {
+      manualQuotaUsd = undefined;
+    } else if (
+      typeof input.manualQuotaUsd === 'number' &&
+      Number.isFinite(input.manualQuotaUsd) &&
+      input.manualQuotaUsd >= 0
+    ) {
+      manualQuotaUsd = input.manualQuotaUsd;
+    }
+
+    const groupTag =
+      input.groupTag === undefined ? existing?.groupTag : input.groupTag?.trim() || undefined;
+    const accountGroup =
+      input.accountGroup === undefined ? existing?.accountGroup : input.accountGroup?.trim() || undefined;
+
     const nextProvider: RelayProvider = {
       id,
       name,
@@ -278,6 +616,8 @@ export class RelayStore {
       apiKey,
       envKey,
       defaultModel: input.defaultModel?.trim() || undefined,
+      groupTag,
+      accountGroup,
       extraHeaders:
         input.extraHeaders !== undefined
           ? mergeExtraHeaders(input.extraHeaders, existing?.extraHeaders)
@@ -285,6 +625,20 @@ export class RelayStore {
       enabled: input.enabled ?? existing?.enabled ?? true,
       cachedModels: existing?.cachedModels ?? [],
       manualModels,
+      billingMode: input.billingMode ?? existing?.billingMode ?? 'auto',
+      billingMultiplier: positiveOrDefault(
+        input.billingMultiplier ?? existing?.billingMultiplier,
+        DEFAULT_BILLING_MULTIPLIER,
+      ),
+      usdToCnyRate: positiveOrDefault(
+        input.usdToCnyRate ?? existing?.usdToCnyRate,
+        DEFAULT_USD_TO_CNY_RATE,
+      ),
+      quotaPerUsd: positiveOrDefault(input.quotaPerUsd ?? existing?.quotaPerUsd, 500_000),
+      manualQuotaUsd,
+      modelPricing: input.modelPricing ?? existing?.modelPricing,
+      modelRoutes: input.modelRoutes ?? existing?.modelRoutes,
+      lastQuota: existing?.lastQuota,
       lastTestAt: existing?.lastTestAt,
       lastLatencyMs: existing?.lastLatencyMs,
       lastStatus: existing?.lastStatus,
@@ -344,7 +698,14 @@ export class RelayStore {
 
   updateProviderTestResult(
     id: string,
-    result: { status: 'ok' | 'error'; latencyMs: number; error?: string; cachedModels?: string[] },
+    result: {
+      status: 'ok' | 'error';
+      latencyMs: number;
+      error?: string;
+      cachedModels?: string[];
+      modelRoutes?: Record<string, ModelRoute>;
+      discoveredPricing?: Record<string, ModelPrice>;
+    },
   ): UiStateSnapshot {
     const data = this.readData();
     const provider = data.providers.find((p) => p.id === id);
@@ -358,6 +719,59 @@ export class RelayStore {
       if (!provider.defaultModel && provider.cachedModels.length > 0) {
         provider.defaultModel = provider.cachedModels[0];
       }
+    }
+    if (result.modelRoutes && Object.keys(result.modelRoutes).length > 0) {
+      provider.modelRoutes = result.modelRoutes;
+    }
+    if (result.discoveredPricing && Object.keys(result.discoveredPricing).length > 0) {
+      provider.modelPricing = {
+        ...result.discoveredPricing,
+        ...(provider.modelPricing ?? {}),
+      };
+    }
+    provider.updatedAt = new Date().toISOString();
+    this.writeData(data);
+    return this.getStateForUi();
+  }
+
+  updateProviderQuota(id: string, quota: QuotaSnapshot): UiStateSnapshot {
+    const data = this.readData();
+    const provider = data.providers.find((p) => p.id === id);
+    if (!provider) throw new Error(`未找到中转站: ${id}`);
+    provider.lastQuota = quota;
+    provider.updatedAt = new Date().toISOString();
+    this.writeData(data);
+    return this.getStateForUi();
+  }
+
+  saveModelPricing(providerId: string, modelId: string, price: ModelPrice): UiStateSnapshot {
+    const data = this.readData();
+    const provider = data.providers.find((p) => p.id === providerId);
+    if (!provider) throw new Error(`未找到中转站: ${providerId}`);
+    if (
+      !Number.isFinite(price.inputPerMillion) ||
+      price.inputPerMillion < 0 ||
+      !Number.isFinite(price.outputPerMillion) ||
+      price.outputPerMillion < 0
+    ) {
+      throw new Error('单价必须为大于等于 0 的数字');
+    }
+    if (!provider.modelPricing) provider.modelPricing = {};
+    provider.modelPricing[modelId.trim()] = {
+      inputPerMillion: price.inputPerMillion,
+      outputPerMillion: price.outputPerMillion,
+    };
+    provider.updatedAt = new Date().toISOString();
+    this.writeData(data);
+    return this.getStateForUi();
+  }
+
+  deleteModelPricing(providerId: string, modelId: string): UiStateSnapshot {
+    const data = this.readData();
+    const provider = data.providers.find((p) => p.id === providerId);
+    if (!provider) throw new Error(`未找到中转站: ${providerId}`);
+    if (provider.modelPricing) {
+      delete provider.modelPricing[modelId.trim()];
     }
     provider.updatedAt = new Date().toISOString();
     this.writeData(data);
@@ -413,8 +827,95 @@ export class RelayStore {
     return full;
   }
 
+  recordCallAndLog(entry: Omit<CallLogEntry, 'id' | 'timestamp' | 'officialUsd' | 'billedUsd' | 'billedCny' | 'priced' | 'estimatedSplit'>): CallLogEntry {
+    const provider = this.getProviderRaw(entry.providerId);
+    const inTok = entry.promptTokens ?? 0;
+    const outTok = entry.completionTokens ?? 0;
+    const totTok = entry.totalTokens ?? inTok + outTok;
+
+    const cost = calculateCost({
+      modelId: entry.modelId,
+      promptTokens: inTok,
+      completionTokens: outTok,
+      totalTokens: totTok,
+      billingMultiplier: provider?.billingMultiplier,
+      usdToCnyRate: provider?.usdToCnyRate,
+      customPricing: provider?.modelPricing,
+    });
+
+    const full = this.appendLog({
+      ...entry,
+      totalTokens: totTok > 0 ? totTok : entry.totalTokens,
+      officialUsd: cost.priced ? cost.officialUsd : undefined,
+      billedUsd: cost.priced ? cost.billedUsd : undefined,
+      billedCny: cost.priced ? cost.billedCny : undefined,
+      priced: cost.priced,
+      estimatedSplit: cost.estimatedSplit,
+    });
+
+    if (entry.source !== 'test') {
+      const stats = this.readUsageRaw();
+      this.applyDeltaToStats(
+        stats,
+        entry.providerId,
+        entry.providerName,
+        entry.modelId,
+        localDateKey(full.timestamp),
+        {
+          requests: 1,
+          successRequests: entry.status === 'ok' ? 1 : 0,
+          errorRequests: entry.status === 'error' ? 1 : 0,
+          promptTokens: inTok,
+          completionTokens: outTok,
+          totalTokens: totTok,
+          officialUsd: cost.officialUsd,
+          billedUsd: cost.billedUsd,
+          billedCny: cost.billedCny,
+        },
+      );
+      this.writeUsageRaw(stats);
+    }
+
+    return full;
+  }
+
   clearLogs(): UiStateSnapshot {
     this.writeLogs([]);
+    return this.getStateForUi();
+  }
+
+  resetUsageStats(providerId?: string): UiStateSnapshot {
+    if (!providerId) {
+      this.writeUsageRaw({
+        version: 1,
+        total: emptyUsageBucket(),
+        byDay: {},
+        byProvider: {},
+        byModel: {},
+      });
+      return this.getStateForUi();
+    }
+
+    const stats = this.readUsageRaw();
+    const provBucket = stats.byProvider[providerId];
+    if (provBucket) {
+      stats.total.requests = Math.max(0, stats.total.requests - provBucket.requests);
+      stats.total.successRequests = Math.max(0, stats.total.successRequests - provBucket.successRequests);
+      stats.total.errorRequests = Math.max(0, stats.total.errorRequests - provBucket.errorRequests);
+      stats.total.promptTokens = Math.max(0, stats.total.promptTokens - provBucket.promptTokens);
+      stats.total.completionTokens = Math.max(0, stats.total.completionTokens - provBucket.completionTokens);
+      stats.total.totalTokens = Math.max(0, stats.total.totalTokens - provBucket.totalTokens);
+      stats.total.officialUsd = Math.max(0, stats.total.officialUsd - provBucket.officialUsd);
+      stats.total.billedUsd = Math.max(0, stats.total.billedUsd - provBucket.billedUsd);
+      stats.total.billedCny = Math.max(0, stats.total.billedCny - provBucket.billedCny);
+      delete stats.byProvider[providerId];
+    }
+    for (const k of Object.keys(stats.byModel)) {
+      if (stats.byModel[k]?.providerId === providerId) {
+        delete stats.byModel[k];
+      }
+    }
+    this.writeUsageRaw(stats);
     return this.getStateForUi();
   }
 
@@ -431,7 +932,6 @@ export class RelayStore {
     const reqProvider = opts.provider?.trim();
     const reqModel = opts.model?.trim();
 
-    // 1. Check alias match when provider is not explicitly pinning another station
     if (reqModel && !reqProvider) {
       const aliasHit = data.aliases.find((a) => a.alias.toLowerCase() === reqModel.toLowerCase());
       if (aliasHit) {
@@ -441,7 +941,6 @@ export class RelayStore {
         return { provider: p, modelId: aliasHit.modelId };
       }
 
-      // 2. Check "<providerId>/<modelId>" prefix only when prefix matches a configured provider ID
       const slashIdx = reqModel.indexOf('/');
       if (slashIdx > 0) {
         const maybeProviderId = reqModel.slice(0, slashIdx);
@@ -457,7 +956,6 @@ export class RelayStore {
       }
     }
 
-    // 3. Explicit provider (match by id or name) or default provider
     let provider: RelayProvider | undefined;
     if (reqProvider) {
       provider = data.providers.find(
@@ -476,7 +974,6 @@ export class RelayStore {
         enabledProviders.find((p) => p.id === data.defaultProviderId) ?? enabledProviders[0];
     }
 
-    // Check alias if provider was explicitly passed alongside alias name
     let resolvedModel = reqModel;
     if (resolvedModel) {
       const scopedAlias = data.aliases.find(

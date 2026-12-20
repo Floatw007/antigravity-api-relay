@@ -4,6 +4,7 @@ dist/
 .env.*
 providers.json
 logs.json
+usage-stats.json
 *.log
 *.pem
 *.key

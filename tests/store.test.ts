@@ -59,6 +59,20 @@ test('RelayStore persists with 0600 permissions and preserves apiKey on blank ed
     assert.equal('baseUrl' in modelView, false);
     assert.equal('extraHeaders' in modelView, false);
     assert.equal(afterEdit.defaultProviderId, 'main-relay');
+
+    // Verify sanitized public-catalog.json written with 0600 and zero secrets/urls
+    const catalogFile = path.join(dir, 'public-catalog.json');
+    assert.equal(fs.existsSync(catalogFile), true);
+    assert.equal(fs.statSync(catalogFile).mode & 0o777, 0o600);
+    const catalogRaw = fs.readFileSync(catalogFile, 'utf8');
+    assert.equal(catalogRaw.includes('sk-super-secret-12345678'), false);
+    assert.equal(catalogRaw.includes('relay.example.com'), false);
+    const catalog = JSON.parse(catalogRaw) as {
+      providers: Array<{ id: string; name: string; defaultModel?: string }>;
+    };
+    assert.equal(catalog.providers.length, 1);
+    assert.equal(catalog.providers[0].id, 'main-relay');
+    assert.equal(catalog.providers[0].defaultModel, 'gpt-5.4');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -111,6 +125,80 @@ test('RelayStore resolves aliases, provider/model prefixes, and vendor/model Ope
     const r3 = store.resolveTarget({ model: 'anthropic/claude-3.7-sonnet' });
     assert.equal(r3.provider.id, 'openrouter');
     assert.equal(r3.modelId, 'anthropic/claude-3.7-sonnet');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RelayStore tracks usage-stats.json with 0600, backfills from legacy logs.json, and projects manual quota', () => {
+  const dir = makeTempDir();
+  try {
+    const store = new RelayStore(dir);
+    store.saveProvider({
+      id: 'xinwang',
+      name: '测试站',
+      protocol: 'openai-chat',
+      baseUrl: 'https://relay.example.com/v1',
+      authMode: 'inline',
+      apiKey: 'sk-test-12345678',
+      billingMultiplier: 0.12,
+      usdToCnyRate: 7.2,
+      manualQuotaUsd: 10,
+      enabled: true,
+    });
+
+    // Simulate legacy logs.json written before usage-stats.json existed
+    fs.writeFileSync(
+      path.join(dir, 'logs.json'),
+      JSON.stringify([
+        {
+          id: 'legacy-1',
+          timestamp: new Date().toISOString(),
+          source: 'agent',
+          providerId: 'xinwang',
+          providerName: '测试站',
+          modelId: 'gpt-6.3-astra',
+          protocol: 'openai-chat',
+          latencyMs: 1200,
+          status: 'ok',
+          totalTokens: 10000,
+        },
+      ]),
+      { mode: 0o600 },
+    );
+
+    const state = store.getStateForUi();
+    assert.equal(state.usage.total.requests, 1);
+    assert.equal(state.usage.total.totalTokens, 10000);
+    assert.ok(state.usage.total.billedCny > 0);
+
+    const usageMode = fs.statSync(path.join(dir, 'usage-stats.json')).mode & 0o777;
+    assert.equal(usageMode, 0o600);
+
+    // Manual quota dynamically subtracts local billed USD
+    const pUi = state.providers[0];
+    assert.equal(pUi.lastQuota?.source, 'manual');
+    assert.equal(pUi.lastQuota?.totalUsd, 10);
+    assert.ok((pUi.lastQuota?.remainingUsd ?? 10) < 10);
+
+    // Record another call and verify custom pricing override
+    store.saveModelPricing('xinwang', 'gpt-6.3-astra', { inputPerMillion: 2, outputPerMillion: 10 });
+    store.recordCallAndLog({
+      source: 'playground',
+      providerId: 'xinwang',
+      providerName: '测试站',
+      modelId: 'gpt-6.3-astra',
+      protocol: 'openai-chat',
+      latencyMs: 500,
+      status: 'ok',
+      promptTokens: 50000,
+      completionTokens: 10000,
+    });
+
+    const after = store.getStateForUi();
+    assert.equal(after.usage.total.requests, 2);
+    assert.equal(after.usage.total.totalTokens, 70000);
+    assert.equal(after.usage.byModel[0].unitPrice?.source, 'custom');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -3,10 +3,49 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import {
+  extractOriginSafe,
+  summarizeSharedQuotas,
+  type SharedWalletPeerInfo,
+} from '../shared/quota-summary.js';
 
 type ProtocolType = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini';
 type AuthMode = 'inline' | 'env';
+type BillingMode =
+  | 'auto'
+  | 'openai-billing'
+  | 'new-api'
+  | 'openrouter'
+  | 'deepseek'
+  | 'sub2api'
+  | 'manual';
 type TabId = 'providers' | 'models' | 'playground' | 'logs';
+
+interface QuotaSnapshot {
+  source: Exclude<BillingMode, 'auto'>;
+  fetchedAt: string;
+  unlimited: boolean;
+  currency: 'USD' | 'CNY';
+  quotaScope?: 'account' | 'key';
+  keyUsedUsd?: number;
+  keyTodayUsedUsd?: number;
+  keyTotalTokens?: number;
+  totalUsd?: number;
+  usedUsd?: number;
+  remainingUsd?: number;
+  totalCny?: number;
+  usedCny?: number;
+  remainingCny?: number;
+  expiresAt?: string;
+  tokenName?: string;
+  note?: string;
+  error?: string;
+}
+
+interface ModelPrice {
+  inputPerMillion: number;
+  outputPerMillion: number;
+}
 
 interface UiProvider {
   id: string;
@@ -18,11 +57,21 @@ interface UiProvider {
   hasKey: boolean;
   maskedKey: string;
   defaultModel?: string;
+  groupTag?: string;
+  accountGroup?: string;
   extraHeaders?: Record<string, string>;
   enabled: boolean;
   cachedModels: string[];
   manualModels: string[];
   allModels: string[];
+  billingMode: BillingMode;
+  billingMultiplier: number;
+  usdToCnyRate: number;
+  quotaPerUsd: number;
+  manualQuotaUsd?: number;
+  modelPricing?: Record<string, ModelPrice>;
+  modelRoutes?: Record<string, { protocol: ProtocolType; baseUrl?: string }>;
+  lastQuota?: QuotaSnapshot;
   lastTestAt?: string;
   lastLatencyMs?: number;
   lastStatus?: 'ok' | 'error';
@@ -36,10 +85,18 @@ interface ModelAlias {
   description?: string;
 }
 
+type CallLogSource = 'agent' | 'cli' | 'playground' | 'test';
+const LOG_SOURCE_LABELS: Record<CallLogSource, string> = {
+  agent: '主对话',
+  cli: '终端 CLI',
+  playground: '测试台',
+  test: '测速',
+};
+
 interface CallLogEntry {
   id: string;
   timestamp: string;
-  source: 'agent' | 'playground' | 'test';
+  source: CallLogSource;
   providerId: string;
   providerName: string;
   modelId: string;
@@ -49,7 +106,39 @@ interface CallLogEntry {
   promptTokens?: number;
   completionTokens?: number;
   totalTokens?: number;
+  officialUsd?: number;
+  billedUsd?: number;
+  billedCny?: number;
+  priced?: boolean;
   error?: string;
+}
+
+interface UsageBucket {
+  requests: number;
+  successRequests: number;
+  errorRequests: number;
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  officialUsd: number;
+  billedUsd: number;
+  billedCny: number;
+}
+
+interface ModelUsageBucket extends UsageBucket {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  unitPrice?: ModelPrice & { source: 'custom' | 'builtin' };
+}
+
+interface UsageStatsSnapshot {
+  total: UsageBucket;
+  today: UsageBucket;
+  todayDate: string;
+  byDay: Record<string, UsageBucket>;
+  byProvider: Record<string, UsageBucket>;
+  byModel: ModelUsageBucket[];
 }
 
 interface UiState {
@@ -58,6 +147,7 @@ interface UiState {
   providers: UiProvider[];
   aliases: ModelAlias[];
   logs: CallLogEntry[];
+  usage: UsageStatsSnapshot;
 }
 
 const PROTOCOL_LABELS: Record<ProtocolType, string> = {
@@ -67,6 +157,16 @@ const PROTOCOL_LABELS: Record<ProtocolType, string> = {
   gemini: 'Gemini Native (/v1beta)',
 };
 
+const BILLING_MODE_LABELS: Record<BillingMode, string> = {
+  auto: '自动探测（推荐）',
+  'openai-billing': 'OpenAI Billing (/dashboard/billing)',
+  'new-api': 'New-API (/api/usage/token)',
+  openrouter: 'OpenRouter (/credits)',
+  deepseek: 'DeepSeek (/user/balance)',
+  sub2api: 'Sub2API (/v1/usage)',
+  manual: '手动初始额度推算',
+};
+
 const BASE_URL_HINTS: Record<ProtocolType, string> = {
   'openai-chat': 'https://your-relay.example.com/v1',
   'openai-responses': 'https://your-relay.example.com/v1',
@@ -74,22 +174,49 @@ const BASE_URL_HINTS: Record<ProtocolType, string> = {
   gemini: 'https://your-relay.example.com',
 };
 
-const app = new App({ name: 'API中转站', version: '1.0.0' }, {});
+function emptyBucket(): UsageBucket {
+  return {
+    requests: 0,
+    successRequests: 0,
+    errorRequests: 0,
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    officialUsd: 0,
+    billedUsd: 0,
+    billedCny: 0,
+  };
+}
+
+const app = new App({ name: 'API中转站', version: '1.4.1' }, {});
 
 let state: UiState = {
   providers: [],
   aliases: [],
   logs: [],
+  usage: {
+    total: emptyBucket(),
+    today: emptyBucket(),
+    todayDate: new Date().toISOString().slice(0, 10),
+    byDay: {},
+    byProvider: {},
+    byModel: [],
+  },
 };
 
 let activeTab: TabId = 'providers';
 let busyProviderIds = new Set<string>();
+let quotaBusyIds = new Set<string>();
+let refreshingAllQuotas = false;
+let importingOpenCodeGo = false;
 let confirmDeleteProviderId: string | null = null;
 let confirmDeleteAlias: string | null = null;
+let confirmResetUsage = false;
 
 // Modal state for provider editor
 let editorOpen = false;
 let editingProviderId: string | null = null;
+let cloneSourceProviderId: string | null = null;
 let formProtocol: ProtocolType = 'openai-chat';
 let formAuthMode: AuthMode = 'inline';
 
@@ -99,6 +226,16 @@ let modelSearchQuery = '';
 let aliasDraft: { providerId: string; modelId: string; alias: string; description: string } | null = null;
 let manualModelInput = '';
 let manualModelProviderId = '';
+
+// Usage tab custom price editor
+let priceDraft: {
+  providerId: string;
+  providerName: string;
+  modelId: string;
+  inputPerMillion: string;
+  outputPerMillion: string;
+  hasCustom: boolean;
+} | null = null;
 
 // Playground state
 let pgTargetMode: 'provider' | 'alias' = 'provider';
@@ -116,6 +253,9 @@ let pgResult: {
   error?: string;
   latencyMs?: number;
   usage?: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+  billedUsd?: number;
+  billedCny?: number;
+  priced?: boolean;
   providerName?: string;
   modelId?: string;
 } | null = null;
@@ -133,6 +273,21 @@ function esc(str: unknown): string {
     .replace(/'/g, '&#39;');
 }
 
+function fmtUsd(val?: number, digits = 4): string {
+  if (val === undefined || !Number.isFinite(val)) return '-';
+  return `$${val.toFixed(digits)}`;
+}
+
+function fmtCny(val?: number, digits = 4): string {
+  if (val === undefined || !Number.isFinite(val)) return '-';
+  return `¥${val.toFixed(digits)}`;
+}
+
+function fmtCompactTokens(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  return n.toLocaleString();
+}
+
 function showToast(text: string, kind: 'ok' | 'err' = 'ok'): void {
   const id = ++toastSeq;
   toasts.push({ id, kind, text });
@@ -140,7 +295,7 @@ function showToast(text: string, kind: 'ok' | 'err' = 'ok'): void {
   setTimeout(() => {
     toasts = toasts.filter((t) => t.id !== id);
     renderToasts();
-  }, 3600);
+  }, 3800);
 }
 
 function applyStructuredState(sc: unknown): void {
@@ -152,6 +307,7 @@ function applyStructuredState(sc: unknown): void {
       providers: obj.providers,
       aliases: Array.isArray(obj.aliases) ? obj.aliases : [],
       logs: Array.isArray(obj.logs) ? obj.logs : [],
+      usage: obj.usage ?? state.usage,
     };
     if (obj.activeTab && ['providers', 'models', 'playground', 'logs'].includes(obj.activeTab)) {
       activeTab = obj.activeTab;
@@ -212,12 +368,14 @@ function formatTime(iso?: string): string {
   }
 }
 
-function openEditor(providerId: string | null): void {
+function openEditor(providerId: string | null, cloneFromId: string | null = null): void {
   editingProviderId = providerId;
-  if (providerId) {
-    const existing = state.providers.find((p) => p.id === providerId);
+  cloneSourceProviderId = cloneFromId;
+  const sourceId = providerId ?? cloneFromId;
+  if (sourceId) {
+    const existing = state.providers.find((p) => p.id === sourceId);
     formProtocol = existing?.protocol ?? 'openai-chat';
-    formAuthMode = existing?.authMode ?? 'inline';
+    formAuthMode = cloneFromId ? 'inline' : existing?.authMode ?? 'inline';
   } else {
     formProtocol = 'openai-chat';
     formAuthMode = 'inline';
@@ -229,6 +387,7 @@ function openEditor(providerId: string | null): void {
 function closeEditor(): void {
   editorOpen = false;
   editingProviderId = null;
+  cloneSourceProviderId = null;
   render();
 }
 
@@ -245,16 +404,216 @@ function renderToasts(): void {
     .join('');
 }
 
+function groupProvidersByOrigin(): Map<string, UiProvider[]> {
+  const map = new Map<string, UiProvider[]>();
+  for (const p of state.providers) {
+    const origin = extractOriginSafe(p.baseUrl) || p.id;
+    const arr = map.get(origin) ?? [];
+    arr.push(p);
+    map.set(origin, arr);
+  }
+  return map;
+}
+
+function deriveGroupTag(p: UiProvider, sameOriginPeers: UiProvider[]): string {
+  if (p.groupTag?.trim()) return p.groupTag.trim();
+  if (sameOriginPeers.length <= 1) return '';
+  const nameMatch = p.name.match(/[_/\-\s]+([^_/\-\s]+)$/);
+  if (nameMatch?.[1]) return nameMatch[1];
+  return p.id;
+}
+
+function getKeyTail(p: UiProvider): string {
+  if (p.authMode === 'env') return p.envKey ? `env:${p.envKey}` : '';
+  const m = p.maskedKey?.match(/••••([^\s]+)$/);
+  return m?.[1] ? `…${m[1]}` : '';
+}
+
+function getProviderAccentIdx(p: UiProvider, sameOriginPeers: UiProvider[]): number {
+  if (sameOriginPeers.length > 1) {
+    const idx = sameOriginPeers.findIndex((x) => x.id === p.id);
+    return (idx >= 0 ? idx : 0) % 5;
+  }
+  let h = 0;
+  const s = p.groupTag || p.id;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h % 5;
+}
+
+function renderGroupPill(p: UiProvider, sameOriginPeers: UiProvider[]): string {
+  const tag = deriveGroupTag(p, sameOriginPeers);
+  if (!tag) return '';
+  const idx = getProviderAccentIdx(p, sameOriginPeers);
+  return `<span class="group-pill group-pill-${idx}" title="分组标识">${esc(tag)}</span>`;
+}
+
+function formatProviderOptionLabel(p: UiProvider, sameOriginPeers: UiProvider[]): string {
+  const tag = deriveGroupTag(p, sameOriginPeers);
+  const tail = getKeyTail(p);
+  return `${p.name}${tag ? ` [${tag}]` : ''}${tail ? ` · ${tail}` : ''} (${p.protocol})`;
+}
+
+function getSameOriginUniqueModels(p: UiProvider, sameOriginPeers: UiProvider[]): string[] {
+  if (sameOriginPeers.length <= 1) return [];
+  const otherModels = new Set<string>();
+  for (const peer of sameOriginPeers) {
+    if (peer.id === p.id) continue;
+    for (const m of peer.allModels) otherModels.add(m);
+  }
+  return p.allModels.filter((m) => !otherModels.has(m));
+}
+
+function renderGlobalKpiStrip(): string {
+  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const qSum = summarizeSharedQuotas(state.providers);
+
+  let quotaMain = '未查询';
+  let quotaSub = '点击右侧按钮刷新中转站余额';
+  if (qSum.walletCount > 0) {
+    quotaMain = `${fmtUsd(qSum.totalRemainingUsd, 2)} · ${fmtCny(qSum.totalRemainingCny, 2)}`;
+    const dedupeNote =
+      qSum.dedupedCount > 0 ? `（已去重 ${qSum.providerCount} 个共享余额分组）` : '';
+    const unlimNote =
+      qSum.unlimitedCount > 0 ? ` · 另有 ${qSum.unlimitedCount} 个订阅/无限站` : '';
+    quotaSub = `来自 ${qSum.walletCount} 个独立账号钱包${dedupeNote}${unlimNote}`;
+  } else if (qSum.unlimitedCount > 0) {
+    quotaMain = '无限额度';
+    quotaSub = `${qSum.unlimitedCount} 个中转站为订阅/无限额度`;
+  } else if (enabledProviders.some((p) => p.lastQuota?.error)) {
+    quotaMain = '需手动设定';
+    quotaSub = '中转站未开放标准余额接口，可在编辑中设初始额度';
+  }
+
+  const u = state.usage?.total ?? emptyBucket();
+  const today = state.usage?.today ?? emptyBucket();
+  const okRate = u.requests > 0 ? Math.round((u.successRequests / u.requests) * 100) : 0;
+
+  return `
+    <section class="kpi-strip">
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>总剩余额度</span>
+          <button class="btn btn-sm" data-action="refresh-all-quotas" ${refreshingAllQuotas || enabledProviders.length === 0 ? 'disabled' : ''}>
+            ${refreshingAllQuotas ? '刷新中…' : '刷新全部额度'}
+          </button>
+        </div>
+        <div class="kpi-main">${esc(quotaMain)}</div>
+        <div class="kpi-sub">${esc(quotaSub)}</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>累计消耗 Tokens</span>
+          <span class="badge">${u.requests} 次调用</span>
+        </div>
+        <div class="kpi-main">${fmtCompactTokens(u.totalTokens)}</div>
+        <div class="kpi-sub">输入 ${fmtCompactTokens(u.promptTokens)} · 输出 ${fmtCompactTokens(u.completionTokens)} ｜ 今日 ${fmtCompactTokens(today.totalTokens)}</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>折算消耗金额（按倍率/汇率）</span>
+          <span class="badge badge-info">实扣折算</span>
+        </div>
+        <div class="kpi-main">${fmtCny(u.billedCny, 4)} <span class="hint" style="font-size:12px;">(${fmtUsd(u.billedUsd, 4)})</span></div>
+        <div class="kpi-sub">官方原价 ${fmtUsd(u.officialUsd, 4)} ｜ 今日 ${fmtCny(today.billedCny, 4)}</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-head">
+          <span>调用成功率</span>
+          <span class="badge">${state.usage?.todayDate ?? '-'}</span>
+        </div>
+        <div class="kpi-main">${u.requests > 0 ? `${okRate}%` : '-'}</div>
+        <div class="kpi-sub">成功 ${u.successRequests} / 失败 ${u.errorRequests}</div>
+      </div>
+    </section>
+  `;
+}
+
+function renderProviderQuotaBlock(p: UiProvider, sharedPeer?: SharedWalletPeerInfo): string {
+  const q = p.lastQuota;
+  const pUsage = state.usage?.byProvider?.[p.id];
+  const localTokens = pUsage?.totalTokens ?? 0;
+  const localCny = pUsage?.billedCny ?? 0;
+  const localUsd = pUsage?.billedUsd ?? 0;
+
+  let topHtml = '';
+  let barHtml = '';
+  let subNote = `本插件已消耗 ${fmtCompactTokens(localTokens)} tokens · 折算 ${fmtCny(localCny, 4)} (${fmtUsd(localUsd, 4)})`;
+
+  if (q?.keyUsedUsd !== undefined) {
+    const tokPart =
+      q.keyTotalTokens !== undefined ? ` (${fmtCompactTokens(q.keyTotalTokens)} tok)` : '';
+    subNote += ` ｜ 该分组远端已用 ${fmtUsd(q.keyUsedUsd, 4)}${tokPart}`;
+  }
+
+  const sharedBadgeHtml = sharedPeer
+    ? `<span class="badge badge-shared" title="与 ${esc(sharedPeer.peerNames.join('、'))} 共享同一账号钱包，顶部总余额仅计 1 次">共享钱包</span>`
+    : '';
+
+  if (!q) {
+    topHtml = `<span>剩余额度：<strong class="hint">尚未查询</strong></span><span class="badge">倍率 ${p.billingMultiplier}x</span>`;
+  } else if (q.error) {
+    topHtml = `<span>剩余额度：<strong class="hint">未拉取到</strong></span><span class="badge badge-warning">${esc(q.source)}</span>`;
+    subNote = `${q.error}`;
+  } else if (q.unlimited) {
+    topHtml = `<span>剩余额度：<strong style="color:var(--text-success)">${q.tokenName ? esc(q.tokenName) : '无限额度'}</strong></span><span style="display:inline-flex;gap:4px;align-items:center;">${sharedBadgeHtml}<span class="badge badge-success">${esc(q.source)}</span></span>`;
+    if (q.note) {
+      subNote += ` · ${q.note}`;
+    }
+  } else {
+    const remStr =
+      q.remainingUsd !== undefined || q.remainingCny !== undefined
+        ? `${q.remainingUsd !== undefined ? fmtUsd(q.remainingUsd, 2) : ''}${q.remainingUsd !== undefined && q.remainingCny !== undefined ? ' / ' : ''}${q.remainingCny !== undefined ? fmtCny(q.remainingCny, 2) : ''}`
+        : '未知';
+    const totStr = q.totalUsd !== undefined ? `总额 ${fmtUsd(q.totalUsd, 2)}` : '';
+    topHtml = `<span>剩余 <strong>${esc(remStr)}</strong>${totStr ? ` <span class="hint">/ ${esc(totStr)}</span>` : ''}</span><span style="display:inline-flex;gap:4px;align-items:center;">${sharedBadgeHtml}<span class="badge badge-info">${esc(q.source)}</span></span>`;
+
+    if (q.totalUsd && q.totalUsd > 0 && q.remainingUsd !== undefined) {
+      const pct = Math.max(0, Math.min(100, Math.round((q.remainingUsd / q.totalUsd) * 100)));
+      const cls = pct < 10 ? 'danger' : pct < 30 ? 'warn' : '';
+      barHtml = `
+        <div class="quota-bar-track" title="剩余 ${pct}%">
+          <div class="quota-bar-fill ${cls}" style="width: ${pct}%"></div>
+        </div>
+      `;
+    }
+    if (sharedPeer) {
+      subNote += ` · 与 ${sharedPeer.peerNames.join('、')} 共用账号钱包，顶部总余额不重复累加`;
+    }
+    if (q.note) {
+      subNote += ` · ${q.note}`;
+    }
+  }
+
+  return `
+    <div class="quota-box">
+      <div class="quota-top">${topHtml}</div>
+      ${barHtml}
+      <div class="hint" style="word-break: break-word;">${esc(subNote)}</div>
+    </div>
+  `;
+}
+
 function renderProvidersTab(): string {
   if (state.providers.length === 0) {
     return `
       <div class="empty-box">
         <h3>尚未配置任何 API 中转站</h3>
-        <p>添加你的中转站（支持 OpenAI Chat、Responses、Anthropic、Gemini 协议）并拉取模型后，即可在 Antigravity 任意对话中自由点名调用。</p>
-        <button class="btn btn-primary" data-action="open-add">+ 添加第一个中转站</button>
+        <p>添加你的中转站（支持 OpenAI Chat、Responses、Anthropic、Gemini 协议）并拉取模型后，即可实时查看剩余额度、Token 消耗及金额折算，并在 Antigravity 任意对话中自由调用。</p>
+        <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+          <button class="btn" data-action="import-opencode-go" ${importingOpenCodeGo ? 'disabled' : ''}>
+            ${importingOpenCodeGo ? '导入中…' : '⚡ 导入本机 OpenCode Go'}
+          </button>
+          <button class="btn btn-primary" data-action="open-add">+ 添加第一个中转站</button>
+        </div>
       </div>
     `;
   }
+
+  const originMap = groupProvidersByOrigin();
+  const quotaSummary = summarizeSharedQuotas(state.providers);
 
   return `
     <div class="card-grid">
@@ -262,7 +621,14 @@ function renderProvidersTab(): string {
         .map((p) => {
           const isDef = p.id === state.defaultProviderId;
           const isBusy = busyProviderIds.has(p.id);
+          const isQuotaBusy = quotaBusyIds.has(p.id);
           const isConfirmDel = confirmDeleteProviderId === p.id;
+          const sameOriginPeers = originMap.get(extractOriginSafe(p.baseUrl) || p.id) ?? [p];
+          const accentIdx = getProviderAccentIdx(p, sameOriginPeers);
+          const hasGroupAccent = Boolean(p.groupTag?.trim() || sameOriginPeers.length > 1);
+          const groupPillHtml = renderGroupPill(p, sameOriginPeers);
+          const sharedPeer = quotaSummary.sharedPeersByProviderId[p.id];
+          const uniqueModels = getSameOriginUniqueModels(p, sameOriginPeers);
           const statusBadge =
             p.lastStatus === 'ok'
               ? `<span class="badge badge-success">● 正常 ${p.lastLatencyMs ?? 0}ms</span>`
@@ -270,16 +636,32 @@ function renderProvidersTab(): string {
                 ? `<span class="badge badge-danger">● 异常</span>`
                 : `<span class="badge">○ 未测试</span>`;
 
+          const routeProtocols = new Set(
+            Object.values(p.modelRoutes ?? {}).map((r) => r.protocol),
+          );
+          const protocolBadgeHtml =
+            routeProtocols.size > 1
+              ? `<span class="badge badge-info">多协议自动路由 (${routeProtocols.size})</span>`
+              : `<span class="badge">${esc(p.protocol)}</span>`;
+
+          const uniqueModelsHint =
+            sameOriginPeers.length > 1
+              ? uniqueModels.length > 0
+                ? `${uniqueModels.slice(0, 3).join(', ')}${uniqueModels.length > 3 ? ` 等 ${uniqueModels.length} 个` : ''}`
+                : '与同站其他分组模型重叠'
+              : '';
+
           return `
-            <div class="card ${isDef ? 'is-default' : ''} ${!p.enabled ? 'is-disabled' : ''}">
+            <div class="card ${isDef ? 'is-default' : ''} ${hasGroupAccent ? `has-group-accent group-accent-${accentIdx}` : ''} ${!p.enabled ? 'is-disabled' : ''}">
               <div class="card-head">
                 <div>
                   <div class="card-title-row">
                     <h4 class="card-title">${esc(p.name)}</h4>
+                    ${groupPillHtml}
                     ${isDef ? `<span class="badge badge-info">★ 默认</span>` : ''}
                     ${statusBadge}
                   </div>
-                  <div class="hint mono">id: ${esc(p.id)}</div>
+                  <div class="hint mono">id: ${esc(p.id)} · 倍率 ${p.billingMultiplier}x · ¥${p.usdToCnyRate}/$</div>
                 </div>
                 <label class="switch" title="启用或禁用此中转站">
                   <input type="checkbox" data-action="toggle-enabled" data-id="${esc(p.id)}" ${p.enabled ? 'checked' : ''} />
@@ -287,10 +669,12 @@ function renderProvidersTab(): string {
                 </label>
               </div>
 
+              ${renderProviderQuotaBlock(p, sharedPeer)}
+
               <div class="meta-rows">
                 <div class="meta-row">
                   <span>协议类型</span>
-                  <span class="badge">${esc(p.protocol)}</span>
+                  ${protocolBadgeHtml}
                 </div>
                 <div class="meta-row">
                   <span>Base URL</span>
@@ -308,6 +692,16 @@ function renderProvidersTab(): string {
                   <span>已录入/缓存模型</span>
                   <span class="meta-val">${p.allModels.length} 个</span>
                 </div>
+                ${
+                  uniqueModelsHint
+                    ? `
+                      <div class="meta-row">
+                        <span>同站独有模型</span>
+                        <span class="meta-val mono" title="${esc(uniqueModels.join(', '))}">${esc(uniqueModelsHint)}</span>
+                      </div>
+                    `
+                    : ''
+                }
               </div>
 
               ${p.lastStatus === 'error' && p.lastError ? `<div class="card-error">${esc(p.lastError)}</div>` : ''}
@@ -316,11 +710,15 @@ function renderProvidersTab(): string {
                 <button class="btn btn-sm btn-primary" data-action="test-provider" data-id="${esc(p.id)}" ${isBusy ? 'disabled' : ''}>
                   ${isBusy ? '测试中…' : '测试 & 拉取模型'}
                 </button>
+                <button class="btn btn-sm" data-action="refresh-quota" data-id="${esc(p.id)}" ${isQuotaBusy ? 'disabled' : ''}>
+                  ${isQuotaBusy ? '查询中…' : '刷新额度'}
+                </button>
                 ${
                   !isDef && p.enabled
                     ? `<button class="btn btn-sm" data-action="set-default" data-id="${esc(p.id)}">设为默认</button>`
                     : ''
                 }
+                <button class="btn btn-sm" data-action="clone-provider-group" data-id="${esc(p.id)}" title="复用当前站 URL 与计费参数，快速添加同站另一个分组 Key">复制分组</button>
                 <button class="btn btn-sm" data-action="edit-provider" data-id="${esc(p.id)}">编辑</button>
                 ${
                   isConfirmDel
@@ -437,14 +835,18 @@ function renderModelsTab(): string {
       <div class="panel-head">
         <h4 class="panel-title">模型目录 (${rows.length})</h4>
         <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-          <select id="model-filter-provider" class="select" style="width: auto; min-width: 150px;">
+          <select id="model-filter-provider" class="select" style="width: auto; min-width: 170px;">
             <option value="all" ${modelFilterProvider === 'all' ? 'selected' : ''}>全部中转站</option>
-            ${state.providers
-              .map(
-                (p) =>
-                  `<option value="${esc(p.id)}" ${modelFilterProvider === p.id ? 'selected' : ''}>${esc(p.name)} (${p.allModels.length})</option>`,
-              )
-              .join('')}
+            ${(() => {
+              const originMap = groupProvidersByOrigin();
+              return state.providers
+                .map((p) => {
+                  const peers = originMap.get(extractOriginSafe(p.baseUrl) || p.id) ?? [p];
+                  const tag = deriveGroupTag(p, peers);
+                  return `<option value="${esc(p.id)}" ${modelFilterProvider === p.id ? 'selected' : ''}>${esc(p.name)}${tag ? ` [${esc(tag)}]` : ''} (${p.allModels.length})</option>`;
+                })
+                .join('');
+            })()}
           </select>
           <input id="model-search-input" class="input" style="width: 200px;" placeholder="搜索模型 ID…" value="${esc(modelSearchQuery)}" />
         </div>
@@ -454,13 +856,17 @@ function renderModelsTab(): string {
         state.providers.length > 0
           ? `
             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center;">
-              <select id="manual-model-provider" class="select" style="width: auto; min-width: 140px;">
-                ${state.providers
-                  .map(
-                    (p) =>
-                      `<option value="${esc(p.id)}" ${manualModelProviderId === p.id ? 'selected' : ''}>${esc(p.name)}</option>`,
-                  )
-                  .join('')}
+              <select id="manual-model-provider" class="select" style="width: auto; min-width: 160px;">
+                ${(() => {
+                  const originMap = groupProvidersByOrigin();
+                  return state.providers
+                    .map((p) => {
+                      const peers = originMap.get(extractOriginSafe(p.baseUrl) || p.id) ?? [p];
+                      const tag = deriveGroupTag(p, peers);
+                      return `<option value="${esc(p.id)}" ${manualModelProviderId === p.id ? 'selected' : ''}>${esc(p.name)}${tag ? ` [${esc(tag)}]` : ''}</option>`;
+                    })
+                    .join('');
+                })()}
               </select>
               <input id="manual-model-input" class="input" style="flex: 1; min-width: 200px;" placeholder="手动补充模型 ID（多个用逗号分隔，适合未开放 /models 的中转站）" value="${esc(manualModelInput)}" />
               <button class="btn btn-sm" data-action="add-manual-models">添加模型</button>
@@ -477,29 +883,44 @@ function renderModelsTab(): string {
               <table>
                 <thead>
                   <tr>
-                    <th>中转站</th>
+                    <th>中转站 / 分组</th>
                     <th>模型 ID</th>
                     <th>来源</th>
                     <th>操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${rows
-                    .slice(0, 150)
-                    .map(
-                      (r) => `
-                        <tr>
-                          <td>${esc(r.provider.name)}</td>
-                          <td class="mono">${esc(r.modelId)}</td>
-                          <td><span class="badge">${r.isManual ? '手动' : '远端拉取'}</span></td>
-                          <td>
-                            <button class="btn btn-sm" data-action="start-alias" data-provider="${esc(r.provider.id)}" data-model="${esc(r.modelId)}">设为别名</button>
-                            <button class="btn btn-sm" data-action="pg-from-model" data-provider="${esc(r.provider.id)}" data-model="${esc(r.modelId)}">去测试</button>
-                          </td>
-                        </tr>
-                      `,
-                    )
-                    .join('')}
+                  ${(() => {
+                    const originMap = groupProvidersByOrigin();
+                    return rows
+                      .slice(0, 150)
+                      .map((r) => {
+                        const peers =
+                          originMap.get(extractOriginSafe(r.provider.baseUrl) || r.provider.id) ?? [
+                            r.provider,
+                          ];
+                        const pill = renderGroupPill(r.provider, peers);
+                        const tail = getKeyTail(r.provider);
+                        return `
+                          <tr>
+                            <td>
+                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                <strong>${esc(r.provider.name)}</strong>
+                                ${pill}
+                              </div>
+                              <div class="hint mono">${esc(r.provider.id)}${tail ? ` · ${esc(tail)}` : ''}</div>
+                            </td>
+                            <td class="mono">${esc(r.modelId)}</td>
+                            <td><span class="badge">${r.isManual ? '手动' : '远端拉取'}</span></td>
+                            <td>
+                              <button class="btn btn-sm" data-action="start-alias" data-provider="${esc(r.provider.id)}" data-model="${esc(r.modelId)}">设为别名</button>
+                              <button class="btn btn-sm" data-action="pg-from-model" data-provider="${esc(r.provider.id)}" data-model="${esc(r.modelId)}">去测试</button>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join('');
+                  })()}
                 </tbody>
               </table>
               ${rows.length > 150 ? `<div class="hint" style="margin-top: 8px;">仅显示前 150 条匹配结果，请使用搜索框缩小范围。</div>` : ''}
@@ -560,12 +981,15 @@ function renderPlaygroundTab(): string {
               <div class="field">
                 <label>中转站</label>
                 <select id="pg-provider-select" class="select">
-                  ${state.providers
-                    .map(
-                      (p) =>
-                        `<option value="${esc(p.id)}" ${selectedProvider?.id === p.id ? 'selected' : ''}>${esc(p.name)} (${esc(p.protocol)})</option>`,
-                    )
-                    .join('')}
+                  ${(() => {
+                    const originMap = groupProvidersByOrigin();
+                    return state.providers
+                      .map((p) => {
+                        const peers = originMap.get(extractOriginSafe(p.baseUrl) || p.id) ?? [p];
+                        return `<option value="${esc(p.id)}" ${selectedProvider?.id === p.id ? 'selected' : ''}>${esc(formatProviderOptionLabel(p, peers))}</option>`;
+                      })
+                      .join('');
+                  })()}
                 </select>
               </div>
               <div class="field">
@@ -612,7 +1036,14 @@ function renderPlaygroundTab(): string {
                 ${pgResult.ok ? '响应结果' : '请求失败'}
                 ${pgResult.providerName ? `<span class="badge">${esc(pgResult.providerName)} · ${esc(pgResult.modelId)}</span>` : ''}
                 ${pgResult.latencyMs !== undefined ? `<span class="badge badge-info">${pgResult.latencyMs}ms</span>` : ''}
-                ${pgResult.usage?.totalTokens ? `<span class="badge">${pgResult.usage.totalTokens} tokens</span>` : ''}
+                ${pgResult.usage?.totalTokens ? `<span class="badge">${pgResult.usage.totalTokens} tokens (入 ${pgResult.usage.promptTokens ?? '-'} / 出 ${pgResult.usage.completionTokens ?? '-'})</span>` : ''}
+                ${
+                  pgResult.priced && pgResult.billedCny !== undefined
+                    ? `<span class="badge badge-success">折算 ${fmtCny(pgResult.billedCny, 4)} (${fmtUsd(pgResult.billedUsd, 4)})</span>`
+                    : pgResult.ok
+                      ? `<span class="badge">未定价</span>`
+                      : ''
+                }
               </h4>
               ${
                 pgResult.ok && hostCanSendMessage
@@ -633,44 +1064,211 @@ function renderPlaygroundTab(): string {
 }
 
 function renderLogsTab(): string {
-  const total = state.logs.length;
-  const okCount = state.logs.filter((l) => l.status === 'ok').length;
-  const okRate = total > 0 ? Math.round((okCount / total) * 100) : 0;
+  const u = state.usage?.total ?? emptyBucket();
+  const byModel = state.usage?.byModel ?? [];
+  const totalLogs = state.logs.length;
   const avgLatency =
-    total > 0 ? Math.round(state.logs.reduce((acc, l) => acc + l.latencyMs, 0) / total) : 0;
-  const sumTokens = state.logs.reduce((acc, l) => acc + (l.totalTokens ?? 0), 0);
+    totalLogs > 0 ? Math.round(state.logs.reduce((acc, l) => acc + l.latencyMs, 0) / totalLogs) : 0;
 
   return `
-    <div class="metrics-row">
-      <div class="metric-card">
-        <div class="metric-label">最近调用次数</div>
-        <div class="metric-value">${total}</div>
+    <div class="panel">
+      <div class="panel-head">
+        <h4 class="panel-title">分中转站额度与消耗汇总</h4>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span class="hint">近期平均延迟 ${totalLogs > 0 ? `${avgLatency}ms` : '-'}</span>
+          <button class="btn btn-sm" data-action="refresh-all-quotas" ${refreshingAllQuotas ? 'disabled' : ''}>
+            ${refreshingAllQuotas ? '刷新中…' : '刷新全部额度'}
+          </button>
+        </div>
       </div>
-      <div class="metric-card">
-        <div class="metric-label">成功率</div>
-        <div class="metric-value">${total > 0 ? `${okRate}%` : '-'}</div>
+      ${
+        state.providers.length === 0
+          ? `<div class="hint">暂无中转站。</div>`
+          : `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>中转站</th>
+                    <th>剩余额度 ($ / ¥)</th>
+                    <th>倍率 / 汇率</th>
+                    <th>累计 Tokens (入 / 出)</th>
+                    <th>官方原价 ($)</th>
+                    <th>实扣折算 ($ / ¥)</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${(() => {
+                    const originMap = groupProvidersByOrigin();
+                    const qSum = summarizeSharedQuotas(state.providers);
+                    return state.providers
+                      .map((p) => {
+                        const b = state.usage?.byProvider?.[p.id] ?? emptyBucket();
+                        const q = p.lastQuota;
+                        const isBusy = quotaBusyIds.has(p.id);
+                        const peers = originMap.get(extractOriginSafe(p.baseUrl) || p.id) ?? [p];
+                        const pill = renderGroupPill(p, peers);
+                        const tail = getKeyTail(p);
+                        const sharedPeer = qSum.sharedPeersByProviderId[p.id];
+                        let qText = '未查询';
+                        if (q?.error) qText = '未支持 / 失败';
+                        else if (q?.unlimited) qText = q.tokenName || '无限额度';
+                        else if (q?.remainingUsd !== undefined) {
+                          qText = `${fmtUsd(q.remainingUsd, 2)} / ${fmtCny(q.remainingCny, 2)}`;
+                        } else if (q?.remainingCny !== undefined) {
+                          qText = fmtCny(q.remainingCny, 2);
+                        }
+                        return `
+                          <tr>
+                            <td>
+                              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                <strong>${esc(p.name)}</strong>
+                                ${pill}
+                              </div>
+                              <div class="hint mono">${esc(p.id)}${tail ? ` · ${esc(tail)}` : ''}</div>
+                            </td>
+                            <td>
+                              ${esc(qText)}
+                              ${sharedPeer ? `<div><span class="badge badge-shared">共享钱包</span></div>` : ''}
+                            </td>
+                            <td class="mono">${p.billingMultiplier}x / ¥${p.usdToCnyRate}</td>
+                            <td class="mono">${fmtCompactTokens(b.totalTokens)} <span class="hint">(${fmtCompactTokens(b.promptTokens)} / ${fmtCompactTokens(b.completionTokens)})</span></td>
+                            <td class="mono">${fmtUsd(b.officialUsd, 4)}</td>
+                            <td class="mono"><strong>${fmtCny(b.billedCny, 4)}</strong> <span class="hint">(${fmtUsd(b.billedUsd, 4)})</span></td>
+                            <td>
+                              <button class="btn btn-sm" data-action="refresh-quota" data-id="${esc(p.id)}" ${isBusy ? 'disabled' : ''}>
+                                ${isBusy ? '刷新中…' : '刷新额度'}
+                              </button>
+                            </td>
+                          </tr>
+                        `;
+                      })
+                      .join('');
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          `
+      }
+    </div>
+
+    ${
+      priceDraft
+        ? `
+          <div class="panel" style="border-color: var(--ring-primary)">
+            <div class="panel-head">
+              <h4 class="panel-title">设置模型单价：${esc(priceDraft.providerName)} / ${esc(priceDraft.modelId)}</h4>
+              <button class="btn btn-sm" data-action="cancel-price-draft">关闭</button>
+            </div>
+            <div class="form-grid">
+              <div class="field">
+                <label>输入单价 ($ / 1M tokens)</label>
+                <input id="price-in-input" class="input mono" type="number" step="0.01" min="0" value="${esc(priceDraft.inputPerMillion)}" />
+              </div>
+              <div class="field">
+                <label>输出单价 ($ / 1M tokens)</label>
+                <input id="price-out-input" class="input mono" type="number" step="0.01" min="0" value="${esc(priceDraft.outputPerMillion)}" />
+              </div>
+            </div>
+            <div style="margin-top: 10px; display: flex; gap: 8px;">
+              <button class="btn btn-primary btn-sm" data-action="save-price-draft">保存单价</button>
+              ${
+                priceDraft.hasCustom
+                  ? `<button class="btn btn-danger btn-sm" data-action="delete-price-draft">恢复内置默认</button>`
+                  : ''
+              }
+            </div>
+          </div>
+        `
+        : ''
+    }
+
+    <div class="panel">
+      <div class="panel-head">
+        <h4 class="panel-title">分模型消耗与单价配置 (${byModel.length})</h4>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span class="hint">总计 ${fmtCompactTokens(u.totalTokens)} tokens · ${fmtCny(u.billedCny, 4)}</span>
+          ${
+            u.requests > 0
+              ? confirmResetUsage
+                ? `
+                  <button class="btn btn-sm btn-danger" data-action="confirm-reset-usage">确认重置累计</button>
+                  <button class="btn btn-sm" data-action="cancel-reset-usage">取消</button>
+                `
+                : `<button class="btn btn-sm btn-danger" data-action="ask-reset-usage">重置累计统计</button>`
+              : ''
+          }
+        </div>
       </div>
-      <div class="metric-card">
-        <div class="metric-label">平均延迟</div>
-        <div class="metric-value">${total > 0 ? `${avgLatency}ms` : '-'}</div>
-      </div>
-      <div class="metric-card">
-        <div class="metric-label">累计 Tokens</div>
-        <div class="metric-value">${sumTokens.toLocaleString()}</div>
-      </div>
+      ${
+        byModel.length === 0
+          ? `<div class="hint">尚无模型调用记录。</div>`
+          : `
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>中转站 / 模型</th>
+                    <th>次数</th>
+                    <th>Tokens (入 / 出 / 总)</th>
+                    <th>单价 ($/1M)</th>
+                    <th>官方 ($)</th>
+                    <th>实扣 ($ / ¥)</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${byModel
+                    .map((m) => {
+                      const priceStr = m.unitPrice
+                        ? `$${m.unitPrice.inputPerMillion} / $${m.unitPrice.outputPerMillion} (${m.unitPrice.source === 'custom' ? '自定义' : '内置'})`
+                        : '未定价';
+                      return `
+                        <tr>
+                          <td>
+                            <div>${esc(m.providerName)}</div>
+                            <div class="hint mono">${esc(m.modelId)}</div>
+                          </td>
+                          <td class="mono">${m.requests}</td>
+                          <td class="mono">${fmtCompactTokens(m.promptTokens)} / ${fmtCompactTokens(m.completionTokens)} / <strong>${fmtCompactTokens(m.totalTokens)}</strong></td>
+                          <td class="mono">${esc(priceStr)}</td>
+                          <td class="mono">${fmtUsd(m.officialUsd, 4)}</td>
+                          <td class="mono"><strong>${fmtCny(m.billedCny, 4)}</strong> <span class="hint">(${fmtUsd(m.billedUsd, 4)})</span></td>
+                          <td>
+                            <button
+                              class="btn btn-sm"
+                              data-action="edit-model-price"
+                              data-provider="${esc(m.providerId)}"
+                              data-provider-name="${esc(m.providerName)}"
+                              data-model="${esc(m.modelId)}"
+                              data-in="${m.unitPrice?.inputPerMillion ?? ''}"
+                              data-out="${m.unitPrice?.outputPerMillion ?? ''}"
+                              data-custom="${m.unitPrice?.source === 'custom' ? '1' : '0'}"
+                            >改单价</button>
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')}
+                </tbody>
+              </table>
+            </div>
+          `
+      }
     </div>
 
     <div class="panel">
       <div class="panel-head">
-        <h4 class="panel-title">调用流水（保留最近 100 条）</h4>
+        <h4 class="panel-title">最近调用流水（保留最近 200 条）</h4>
         ${
-          total > 0
-            ? `<button class="btn btn-sm btn-danger" data-action="clear-logs">清空日志</button>`
+          totalLogs > 0
+            ? `<button class="btn btn-sm btn-danger" data-action="clear-logs">清空流水</button>`
             : ''
         }
       </div>
       ${
-        total === 0
+        totalLogs === 0
           ? `<div class="hint">暂无调用记录。</div>`
           : `
             <div class="table-wrap">
@@ -682,7 +1280,8 @@ function renderLogsTab(): string {
                     <th>中转站 / 模型</th>
                     <th>状态</th>
                     <th>延迟</th>
-                    <th>Tokens</th>
+                    <th>Tokens (入/出/总)</th>
+                    <th>折算金额 ($ / ¥)</th>
                     <th>详情</th>
                   </tr>
                 </thead>
@@ -692,7 +1291,7 @@ function renderLogsTab(): string {
                       (l) => `
                         <tr>
                           <td class="mono">${esc(formatTime(l.timestamp))}</td>
-                          <td><span class="badge">${esc(l.source)}</span></td>
+                          <td><span class="badge">${esc(LOG_SOURCE_LABELS[l.source] ?? l.source)}</span></td>
                           <td>
                             <div>${esc(l.providerName)}</div>
                             <div class="hint mono">${esc(l.modelId)}</div>
@@ -703,8 +1302,9 @@ function renderLogsTab(): string {
                             </span>
                           </td>
                           <td class="mono">${l.latencyMs}ms</td>
-                          <td class="mono">${l.totalTokens ?? '-'}</td>
-                          <td style="max-width: 240px; word-break: break-word;">
+                          <td class="mono">${l.totalTokens ? `${l.promptTokens ?? '-'} / ${l.completionTokens ?? '-'} / ${l.totalTokens}` : '-'}</td>
+                          <td class="mono">${l.priced && l.billedCny !== undefined ? `${fmtCny(l.billedCny, 4)} (${fmtUsd(l.billedUsd, 4)})` : '-'}</td>
+                          <td style="max-width: 220px; word-break: break-word;">
                             ${l.error ? `<span style="color: var(--text-danger)">${esc(l.error)}</span>` : '-'}
                           </td>
                         </tr>
@@ -725,13 +1325,24 @@ function renderEditorModal(): string {
   const editing = editingProviderId
     ? state.providers.find((p) => p.id === editingProviderId)
     : undefined;
+  const cloneSrc =
+    !editing && cloneSourceProviderId
+      ? state.providers.find((p) => p.id === cloneSourceProviderId)
+      : undefined;
+  const prefill = editing ?? cloneSrc;
   const headersJson = editing?.extraHeaders ? JSON.stringify(editing.extraHeaders, null, 2) : '';
+  const currentBillingMode: BillingMode = prefill?.billingMode ?? 'auto';
+  const defaultAccountGroup = editing?.accountGroup
+    ? editing.accountGroup
+    : cloneSrc
+      ? cloneSrc.accountGroup || extractOriginSafe(cloneSrc.baseUrl)
+      : '';
 
   return `
     <div class="modal-backdrop" id="modal-backdrop">
       <div class="modal">
         <div class="modal-head">
-          <h3>${editing ? `编辑中转站：${esc(editing.name)}` : '新增 API 中转站'}</h3>
+          <h3>${editing ? `编辑中转站：${esc(editing.name)}` : cloneSrc ? `复制分组（基于 ${esc(cloneSrc.name)}）` : '新增 API 中转站'}</h3>
           <button class="btn btn-sm" data-action="close-editor">关闭</button>
         </div>
 
@@ -739,7 +1350,7 @@ function renderEditorModal(): string {
           <div class="form-grid">
             <div class="field">
               <label>中转站名称 *</label>
-              <input id="f-name" class="input" required value="${esc(editing?.name ?? '')}" placeholder="例如：主力中转站 / OpenRouter" />
+              <input id="f-name" class="input" required value="${esc(editing ? editing.name : cloneSrc ? `${cloneSrc.name}_分组2` : '')}" placeholder="例如：主力中转站 / OpenRouter" />
             </div>
 
             <div class="field">
@@ -761,12 +1372,22 @@ function renderEditorModal(): string {
 
             <div class="field">
               <label>默认模型 ID（可选）</label>
-              <input id="f-default-model" class="input mono" value="${esc(editing?.defaultModel ?? '')}" placeholder="例如：gpt-5.4 或 claude-sonnet-4-6" />
+              <input id="f-default-model" class="input mono" value="${esc(prefill?.defaultModel ?? '')}" placeholder="例如：gpt-5.4 或 claude-sonnet-4-6" />
+            </div>
+
+            <div class="field">
+              <label>分组 / 池子标签（可选，同站多 Key 区分）</label>
+              <input id="f-group-tag" class="input" value="${esc(editing?.groupTag ?? '')}" placeholder="例如：pro / 福利 / 高并发" />
+            </div>
+
+            <div class="field">
+              <label>共享钱包账号标识（可选，同标识合并计额）</label>
+              <input id="f-account-group" class="input mono" value="${esc(defaultAccountGroup)}" placeholder="同账号不同分组共享余额时可填同一标识（留空自动探测）" />
             </div>
 
             <div class="field form-full">
               <label>Base URL *</label>
-              <input id="f-baseurl" class="input mono" required value="${esc(editing?.baseUrl ?? '')}" placeholder="${esc(BASE_URL_HINTS[formProtocol])}" />
+              <input id="f-baseurl" class="input mono" required value="${esc(prefill?.baseUrl ?? '')}" placeholder="${esc(BASE_URL_HINTS[formProtocol])}" />
               <span class="hint">多数 OpenAI / Anthropic 中转站需要以 <span class="mono">/v1</span> 结尾；Gemini 原生填域名根路径即可。</span>
             </div>
 
@@ -800,14 +1421,50 @@ function renderEditorModal(): string {
                 `
             }
 
+            <div class="section-divider">额度查询与计费换算（可选）</div>
+
+            <div class="field">
+              <label>额度查询方式</label>
+              <select id="f-billing-mode" class="select">
+                ${(Object.keys(BILLING_MODE_LABELS) as BillingMode[])
+                  .map(
+                    (m) =>
+                      `<option value="${m}" ${currentBillingMode === m ? 'selected' : ''}>${esc(BILLING_MODE_LABELS[m])}</option>`,
+                  )
+                  .join('')}
+              </select>
+            </div>
+
+            <div class="field">
+              <label>手动初始额度 ($，可选兜底)</label>
+              <input id="f-manual-quota" class="input mono" type="number" step="0.01" min="0" value="${prefill?.manualQuotaUsd !== undefined ? esc(prefill.manualQuotaUsd) : ''}" placeholder="如中转站无余额接口可填预算" />
+            </div>
+
+            <div class="field">
+              <label>分组计费倍率（默认 1）</label>
+              <input id="f-multiplier" class="input mono" type="number" step="0.001" min="0.001" value="${esc(prefill?.billingMultiplier ?? 1)}" />
+              <span class="hint">如 0.12 表示按官方价 0.12 倍折算</span>
+            </div>
+
+            <div class="field">
+              <label>美元→人民币汇率（默认 7.2）</label>
+              <input id="f-rate" class="input mono" type="number" step="0.01" min="0.01" value="${esc(prefill?.usdToCnyRate ?? 7.2)}" />
+              <span class="hint">按 1$=¥1 充值的站可填 1</span>
+            </div>
+
+            <div class="field form-full">
+              <label>New-API 每美元对应 Quota 单位（默认 500000）</label>
+              <input id="f-quota-per-usd" class="input mono" type="number" step="1" min="1" value="${esc(prefill?.quotaPerUsd ?? 500000)}" />
+            </div>
+
             <div class="field form-full">
               <label>手动预设模型列表（可选，逗号或换行分隔）</label>
-              <textarea id="f-manual-models" class="textarea mono" style="min-height: 58px;" placeholder="如中转站不支持 /models 接口，可手动填写，例如：claude-sonnet-4-6, gpt-5.4">${esc((editing?.manualModels ?? []).join(', '))}</textarea>
+              <textarea id="f-manual-models" class="textarea mono" style="min-height: 54px;" placeholder="如中转站不支持 /models 接口，可手动填写，例如：gpt-6.3-astra, claude-sonnet-4-6">${esc((prefill?.manualModels ?? []).join(', '))}</textarea>
             </div>
 
             <div class="field form-full">
               <label>自定义额外请求头 JSON（可选）</label>
-              <textarea id="f-headers" class="textarea mono" style="min-height: 54px;" placeholder='例如：{"X-Custom-Header": "value"}'>${esc(headersJson)}</textarea>
+              <textarea id="f-headers" class="textarea mono" style="min-height: 50px;" placeholder='例如：{"X-Custom-Header": "value"}'>${esc(headersJson)}</textarea>
             </div>
 
             <div class="field form-full" style="flex-direction: row; gap: 18px; align-items: center;">
@@ -851,7 +1508,7 @@ function render(): void {
         <div class="brand-icon">R</div>
         <div>
           <h1 class="brand-title">API中转站</h1>
-          <div class="brand-sub">多中转站管理与全模型自由路由面板</div>
+          <div class="brand-sub">多中转站管理、额度监控与折算计费面板</div>
         </div>
       </div>
 
@@ -860,15 +1517,20 @@ function render(): void {
         <span class="stat-pill">别名 <strong>${state.aliases.length}</strong></span>
         ${defProvider ? `<span class="stat-pill">默认 <strong>${esc(defProvider.name)}</strong></span>` : ''}
         <button class="btn" data-action="refresh">刷新</button>
+        <button class="btn" data-action="import-opencode-go" ${importingOpenCodeGo ? 'disabled' : ''}>
+          ${importingOpenCodeGo ? '导入中…' : '⚡ 导入 OpenCode Go'}
+        </button>
         <button class="btn btn-primary" data-action="open-add">+ 添加中转站</button>
       </div>
     </header>
+
+    ${renderGlobalKpiStrip()}
 
     <nav class="tabs" role="tablist">
       <button class="tab-btn ${activeTab === 'providers' ? 'active' : ''}" data-tab="providers">中转站管理 (${state.providers.length})</button>
       <button class="tab-btn ${activeTab === 'models' ? 'active' : ''}" data-tab="models">模型与别名 (${state.aliases.length})</button>
       <button class="tab-btn ${activeTab === 'playground' ? 'active' : ''}" data-tab="playground">在线测试台</button>
-      <button class="tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">调用日志 (${state.logs.length})</button>
+      <button class="tab-btn ${activeTab === 'logs' ? 'active' : ''}" data-tab="logs">用量与计费 (${state.usage?.total?.requests ?? 0})</button>
     </nav>
 
     <main>${bodyHtml}</main>
@@ -908,8 +1570,15 @@ function bindEvents(): void {
             authMode: target.authMode,
             envKey: target.envKey,
             defaultModel: target.defaultModel,
+            groupTag: target.groupTag,
+            accountGroup: target.accountGroup,
             extraHeaders: target.extraHeaders,
             manualModels: target.manualModels,
+            billingMode: target.billingMode,
+            billingMultiplier: target.billingMultiplier,
+            usdToCnyRate: target.usdToCnyRate,
+            quotaPerUsd: target.quotaPerUsd,
+            manualQuotaUsd: target.manualQuotaUsd,
             enabled: input.checked,
           });
           applyStructuredState(next);
@@ -928,8 +1597,27 @@ function bindEvents(): void {
         if (action === 'refresh') {
           await refreshState();
           showToast('状态已刷新');
+        } else if (action === 'import-opencode-go') {
+          importingOpenCodeGo = true;
+          render();
+          try {
+            const res = await callAppTool<{
+              ok: boolean;
+              modelsCount: number;
+              routesCount: number;
+              latencyMs: number;
+              state: UiState;
+            }>('app_import_opencode_go', {});
+            applyStructuredState(res.state);
+            showToast(`已导入 OpenCode Go，共 ${res.modelsCount} 个模型（支持多协议自动路由）`);
+          } finally {
+            importingOpenCodeGo = false;
+            render();
+          }
         } else if (action === 'open-add') {
           openEditor(null);
+        } else if (action === 'clone-provider-group') {
+          openEditor(null, el.dataset.id!);
         } else if (action === 'edit-provider') {
           openEditor(el.dataset.id!);
         } else if (action === 'close-editor') {
@@ -972,6 +1660,45 @@ function bindEvents(): void {
             }
           } finally {
             busyProviderIds.delete(id);
+            render();
+          }
+        } else if (action === 'refresh-quota') {
+          const id = el.dataset.id!;
+          quotaBusyIds.add(id);
+          render();
+          try {
+            const res = await callAppTool<{ results: Array<{ id: string; quota: QuotaSnapshot }>; state: UiState }>(
+              'app_refresh_quota',
+              { id },
+            );
+            applyStructuredState(res.state);
+            const q = res.results?.[0]?.quota;
+            if (q?.error) {
+              showToast(q.error, 'err');
+            } else {
+              showToast('额度已刷新');
+            }
+          } finally {
+            quotaBusyIds.delete(id);
+            render();
+          }
+        } else if (action === 'refresh-all-quotas') {
+          refreshingAllQuotas = true;
+          render();
+          try {
+            const res = await callAppTool<{ results: Array<{ id: string; quota: QuotaSnapshot }>; state: UiState }>(
+              'app_refresh_quota',
+              {},
+            );
+            applyStructuredState(res.state);
+            const okCount = res.results.filter((r) => !r.quota.error).length;
+            if (okCount > 0) {
+              showToast(`已成功刷新 ${okCount}/${res.results.length} 个中转站额度`);
+            } else {
+              showToast('未检测到开放标准余额接口的中转站，可在编辑中设置手动额度', 'err');
+            }
+          } finally {
+            refreshingAllQuotas = false;
             render();
           }
         } else if (action === 'start-alias') {
@@ -1051,7 +1778,58 @@ function bindEvents(): void {
         } else if (action === 'clear-logs') {
           const next = await callAppTool<UiState>('app_clear_logs');
           applyStructuredState(next);
-          showToast('日志已清空');
+          showToast('流水日志已清空（累计统计保留）');
+          render();
+        } else if (action === 'ask-reset-usage') {
+          confirmResetUsage = true;
+          render();
+        } else if (action === 'cancel-reset-usage') {
+          confirmResetUsage = false;
+          render();
+        } else if (action === 'confirm-reset-usage') {
+          const next = await callAppTool<UiState>('app_reset_usage_stats', {});
+          confirmResetUsage = false;
+          applyStructuredState(next);
+          showToast('累计用量统计已重置');
+          render();
+        } else if (action === 'edit-model-price') {
+          priceDraft = {
+            providerId: el.dataset.provider!,
+            providerName: el.dataset.providerName!,
+            modelId: el.dataset.model!,
+            inputPerMillion: el.dataset.in || '2',
+            outputPerMillion: el.dataset.out || '10',
+            hasCustom: el.dataset.custom === '1',
+          };
+          render();
+        } else if (action === 'cancel-price-draft') {
+          priceDraft = null;
+          render();
+        } else if (action === 'save-price-draft' && priceDraft) {
+          const inVal = Number((document.getElementById('price-in-input') as HTMLInputElement)?.value);
+          const outVal = Number((document.getElementById('price-out-input') as HTMLInputElement)?.value);
+          if (!Number.isFinite(inVal) || inVal < 0 || !Number.isFinite(outVal) || outVal < 0) {
+            showToast('请输入合法的非负单价', 'err');
+            return;
+          }
+          const next = await callAppTool<UiState>('app_save_model_pricing', {
+            providerId: priceDraft.providerId,
+            modelId: priceDraft.modelId,
+            inputPerMillion: inVal,
+            outputPerMillion: outVal,
+          });
+          priceDraft = null;
+          applyStructuredState(next);
+          showToast('自定义单价已保存');
+          render();
+        } else if (action === 'delete-price-draft' && priceDraft) {
+          const next = await callAppTool<UiState>('app_delete_model_pricing', {
+            providerId: priceDraft.providerId,
+            modelId: priceDraft.modelId,
+          });
+          priceDraft = null;
+          applyStructuredState(next);
+          showToast('已恢复默认单价');
           render();
         }
       } catch (err) {
@@ -1168,8 +1946,25 @@ function bindEvents(): void {
         const baseUrl = (document.getElementById('f-baseurl') as HTMLInputElement).value.trim();
         const defaultModel =
           (document.getElementById('f-default-model') as HTMLInputElement).value.trim() || undefined;
+        const groupTagRaw = (document.getElementById('f-group-tag') as HTMLInputElement).value.trim();
+        const accountGroupRaw = (document.getElementById('f-account-group') as HTMLInputElement).value.trim();
         const apiKey = (document.getElementById('f-apikey') as HTMLInputElement | null)?.value.trim();
         const envKey = (document.getElementById('f-envkey') as HTMLInputElement | null)?.value.trim();
+
+        const billingMode = (document.getElementById('f-billing-mode') as HTMLSelectElement)
+          .value as BillingMode;
+        const manualQuotaRaw = (document.getElementById('f-manual-quota') as HTMLInputElement).value.trim();
+        const manualQuotaUsd = manualQuotaRaw ? Number(manualQuotaRaw) : null;
+        const billingMultiplier = Number(
+          (document.getElementById('f-multiplier') as HTMLInputElement).value || '1',
+        );
+        const usdToCnyRate = Number(
+          (document.getElementById('f-rate') as HTMLInputElement).value || '7.2',
+        );
+        const quotaPerUsd = Number(
+          (document.getElementById('f-quota-per-usd') as HTMLInputElement).value || '500000',
+        );
+
         const manualText = (document.getElementById('f-manual-models') as HTMLTextAreaElement).value;
         const manualModels = manualText
           .split(/[\n,，]+/)
@@ -1198,6 +1993,13 @@ function bindEvents(): void {
           apiKey: apiKey || undefined,
           envKey: envKey || undefined,
           defaultModel,
+          groupTag: groupTagRaw || null,
+          accountGroup: accountGroupRaw || null,
+          billingMode,
+          manualQuotaUsd,
+          billingMultiplier,
+          usdToCnyRate,
+          quotaPerUsd,
           manualModels,
           extraHeaders,
           enabled,
@@ -1254,6 +2056,9 @@ async function handleRunPlayground(): Promise<void> {
       text: string;
       latencyMs: number;
       usage: { promptTokens?: number; completionTokens?: number; totalTokens?: number };
+      billedUsd?: number;
+      billedCny?: number;
+      priced?: boolean;
       providerName: string;
       modelId: string;
       state: UiState;
@@ -1265,6 +2070,9 @@ async function handleRunPlayground(): Promise<void> {
       text: res.text,
       latencyMs: res.latencyMs,
       usage: res.usage,
+      billedUsd: res.billedUsd,
+      billedCny: res.billedCny,
+      priced: res.priced,
       providerName: res.providerName,
       modelId: res.modelId,
     };
@@ -1282,9 +2090,7 @@ async function handleRunPlayground(): Promise<void> {
 async function bootstrap(): Promise<void> {
   let hydrated = false;
 
-  app.ontoolinput = () => {
-    // Keep current view smooth
-  };
+  app.ontoolinput = () => {};
 
   app.ontoolresult = (result) => {
     if (result?.structuredContent) {

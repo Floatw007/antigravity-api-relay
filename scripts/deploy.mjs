@@ -22,6 +22,7 @@ fs.mkdirSync(targetDir, { recursive: true });
 
 copyFile('dist/server/mcp-server.mjs', 'server/mcp-server.mjs');
 copyFile('dist/ui/app.html', 'ui/app.html');
+fs.rmSync(path.join(targetDir, 'ui', 'cli.html'), { force: true });
 copyFile('plugin/plugin.json', 'plugin.json');
 copyFile('plugin/mcp_config.json', 'mcp_config.json');
 copyFile('plugin/assets/logo.svg', 'assets/logo.svg');

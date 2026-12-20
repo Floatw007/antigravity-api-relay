@@ -230,6 +230,16 @@ body {
   border-color: var(--ring-primary);
 }
 
+.card.has-group-accent {
+  border-left-width: 3px;
+}
+
+.card.group-accent-0 { border-left-color: #0ea5e9; }
+.card.group-accent-1 { border-left-color: #a855f7; }
+.card.group-accent-2 { border-left-color: #10b981; }
+.card.group-accent-3 { border-left-color: #f59e0b; }
+.card.group-accent-4 { border-left-color: #f43f5e; }
+
 .card.is-disabled {
   opacity: 0.72;
 }
@@ -284,6 +294,37 @@ body {
 .badge-warning {
   background: var(--bg-warning);
   color: var(--text-warning);
+}
+
+.badge-shared {
+  background: rgba(14, 165, 233, 0.14);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.group-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.group-pill-0 { background: rgba(14, 165, 233, 0.16); color: #0284c7; }
+.group-pill-1 { background: rgba(168, 85, 247, 0.16); color: #9333ea; }
+.group-pill-2 { background: rgba(16, 185, 129, 0.16); color: #059669; }
+.group-pill-3 { background: rgba(245, 158, 11, 0.16); color: #d97706; }
+.group-pill-4 { background: rgba(244, 63, 94, 0.16); color: #e11d48; }
+
+@media (prefers-color-scheme: dark) {
+  .group-pill-0 { color: #38bdf8; }
+  .group-pill-1 { color: #c084fc; }
+  .group-pill-2 { color: #34d399; }
+  .group-pill-3 { color: #fbbf24; }
+  .group-pill-4 { color: #fb7185; }
 }
 
 .mono {
@@ -599,6 +640,102 @@ th {
   font-size: 18px;
   font-weight: 700;
   margin-top: 2px;
+}
+
+.metric-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  margin-top: 3px;
+}
+
+/* Global KPI Strip */
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.kpi-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.kpi-main {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.kpi-sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* Quota Box inside Provider Card */
+.quota-box {
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.quota-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.quota-bar-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+
+.quota-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #16a34a;
+  transition: width 0.25s ease;
+}
+
+.quota-bar-fill.warn {
+  background: #d97706;
+}
+
+.quota-bar-fill.danger {
+  background: #dc2626;
+}
+
+.section-divider {
+  grid-column: 1 / -1;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 @media (max-width: 640px) {
