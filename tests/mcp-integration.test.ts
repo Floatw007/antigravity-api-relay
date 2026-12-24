@@ -120,6 +120,9 @@ test('Deployed MCP server exposes UI entrypoints, app-only visibility, self-cont
       'app_playground_chat',
       'app_clear_logs',
       'app_reset_usage_stats',
+      'app_check_update',
+      'app_apply_update',
+      'app_save_update_settings',
     ]) {
       const t = byName.get(appToolName);
       assert.ok(t, `${appToolName} should exist`);

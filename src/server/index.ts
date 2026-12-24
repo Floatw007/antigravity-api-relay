@@ -15,6 +15,7 @@ import {
 } from './relay-client.js';
 import { RelayStore } from './store.js';
 import type { ChatMessage, ProtocolType, QuotaSnapshot } from './types.js';
+import { PluginUpdater } from './updater.js';
 
 const APP_URI = 'ui://api-relay/app.html';
 const APP_MIME_TYPE = 'text/html;profile=mcp-app';
@@ -222,6 +223,15 @@ async function importLocalOpenCodeGo(store: RelayStore) {
 
 const DATA_DIR = parseDataDir();
 const store = new RelayStore(DATA_DIR);
+const updater = new PluginUpdater({
+  pluginName: 'api-relay',
+  displayName: 'API中转站',
+  repo: 'Floatw007/antigravity-api-relay',
+  assetPrefix: 'api-relay-v',
+  fallbackVersion: '1.6.1',
+  dataDir: DATA_DIR,
+  installDir: path.resolve(__dirname, '..'),
+});
 
 const server = new McpServer(
   { name: 'api-relay_manager', version: '1.6.1' },
@@ -288,6 +298,7 @@ server.registerTool(
       structuredContent: {
         activeTab: args?.tab ?? 'providers',
         ...uiState,
+        updateStatus: updater.getCachedStatus(),
       },
     };
   },
@@ -753,7 +764,10 @@ server.registerTool(
     const state = store.getStateForUi();
     return {
       content: [{ type: 'text', text: 'ok' }],
-      structuredContent: state as unknown as Record<string, unknown>,
+      structuredContent: {
+        ...state,
+        updateStatus: updater.getCachedStatus(),
+      } as unknown as Record<string, unknown>,
     };
   },
 );
@@ -1330,6 +1344,81 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'reset' }],
       structuredContent: state as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+server.registerTool(
+  'app_check_update',
+  {
+    title: '检查插件更新',
+    description: 'UI 专用：从 GitHub Releases 检查 API中转站 新版本（支持私有仓库只读 Token）。',
+    inputSchema: {
+      force: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const status = await updater.checkForUpdates({ force: Boolean(args?.force) });
+    return {
+      content: [{ type: 'text', text: status.updateAvailable ? `new:${status.latestVersion}` : 'ok' }],
+      structuredContent: status as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+server.registerTool(
+  'app_apply_update',
+  {
+    title: '执行插件一键更新',
+    description: 'UI 专用：下载校验最新 GitHub Release 并安全覆盖插件代码（保留所有用户数据与密钥）。',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const status = await updater.applyUpdate();
+      return {
+        content: [{ type: 'text', text: `updated:${status.justUpdatedTo ?? status.currentVersion}` }],
+        structuredContent: status as unknown as Record<string, unknown>,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: {
+          ...updater.getCachedStatus(),
+          error: msg,
+        } as unknown as Record<string, unknown>,
+      };
+    }
+  },
+);
+
+server.registerTool(
+  'app_save_update_settings',
+  {
+    title: '保存插件自动更新设置',
+    description: 'UI 专用：保存自动检查/静默更新开关与可选的私有仓库只读 GitHub Token。',
+    inputSchema: {
+      autoCheck: z.boolean().optional(),
+      autoUpdate: z.boolean().optional(),
+      githubToken: z.string().optional(),
+      clearToken: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const status = updater.saveSettingsInput({
+      autoCheck: args?.autoCheck,
+      autoUpdate: args?.autoUpdate,
+      githubToken: args?.githubToken,
+      clearToken: args?.clearToken,
+    });
+    return {
+      content: [{ type: 'text', text: 'saved' }],
+      structuredContent: status as unknown as Record<string, unknown>,
     };
   },
 );

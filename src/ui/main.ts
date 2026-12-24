@@ -141,6 +141,27 @@ interface UsageStatsSnapshot {
   byModel: ModelUsageBucket[];
 }
 
+interface UpdateStatusSnapshot {
+  currentVersion: string;
+  repo: string;
+  autoCheck: boolean;
+  autoUpdate: boolean;
+  hasSavedToken: boolean;
+  tokenSource: 'env' | 'saved' | 'gh_cli' | 'none';
+  maskedToken: string;
+  checking: boolean;
+  updating: boolean;
+  lastCheckAt?: string;
+  updateAvailable: boolean;
+  latestVersion?: string;
+  releaseUrl?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  authRequired?: boolean;
+  justUpdatedTo?: string;
+  error?: string;
+}
+
 interface UiState {
   activeTab?: TabId;
   defaultProviderId?: string;
@@ -148,6 +169,7 @@ interface UiState {
   aliases: ModelAlias[];
   logs: CallLogEntry[];
   usage: UsageStatsSnapshot;
+  updateStatus?: UpdateStatusSnapshot;
 }
 
 const PROTOCOL_LABELS: Record<ProtocolType, string> = {
@@ -264,6 +286,13 @@ let hostCanSendMessage = false;
 let toasts: Array<{ id: number; kind: 'ok' | 'err'; text: string }> = [];
 let toastSeq = 0;
 
+// Plugin auto-updater state
+let updateStatus: UpdateStatusSnapshot | null = null;
+let updateModalOpen = false;
+let updateBannerDismissed = false;
+let updateCheckTriggered = false;
+let updateBusy = false;
+
 function esc(str: unknown): string {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -311,6 +340,9 @@ function applyStructuredState(sc: unknown): void {
     };
     if (obj.activeTab && ['providers', 'models', 'playground', 'logs'].includes(obj.activeTab)) {
       activeTab = obj.activeTab;
+    }
+    if (obj.updateStatus) {
+      updateStatus = obj.updateStatus;
     }
     syncDefaults();
   }
@@ -1489,6 +1521,105 @@ function renderEditorModal(): string {
   `;
 }
 
+function renderUpdateBanner(): string {
+  if (!updateStatus) return '';
+  if (updateStatus.justUpdatedTo) {
+    return `
+      <div class="update-banner ok">
+        <span>✅ 插件已更新至 <strong>v${esc(updateStatus.justUpdatedTo)}</strong>，请在插件管理器重启一次「API中转站」以加载新版（配置与密钥已完整保留）。</span>
+        <div class="update-banner-actions">
+          <button class="btn" data-action="open-update-modal">查看详情</button>
+        </div>
+      </div>
+    `;
+  }
+  if (updateStatus.updateAvailable && !updateBannerDismissed) {
+    return `
+      <div class="update-banner warn">
+        <span>✨ 发现新版本 <strong>v${esc(updateStatus.latestVersion)}</strong>（当前 v${esc(updateStatus.currentVersion)}）</span>
+        <div class="update-banner-actions">
+          <button class="btn btn-primary" data-action="apply-update" ${updateBusy ? 'disabled' : ''}>
+            ${updateBusy ? '更新中…' : '⚡ 一键更新'}
+          </button>
+          <button class="btn" data-action="open-update-modal">更新设置</button>
+          <button class="btn" data-action="dismiss-update-banner" title="暂不提醒">✕</button>
+        </div>
+      </div>
+    `;
+  }
+  return '';
+}
+
+function renderUpdateModal(): string {
+  if (!updateModalOpen) return '';
+  const st = updateStatus;
+  const sourceLabel: Record<string, string> = {
+    env: '环境变量 (GH_TOKEN / GITHUB_TOKEN)',
+    saved: '已加密保存（0600）',
+    gh_cli: '本机 gh CLI 授权',
+    none: '未配置（仅公开仓库可用）',
+  };
+  const notesHtml = st?.releaseNotes
+    ? `<pre class="update-notes">${esc(st.releaseNotes)}</pre>`
+    : '<div class="muted" style="font-size:12px;">暂无更新日志</div>';
+
+  return `
+    <div class="modal-backdrop" data-action="close-update-modal-backdrop">
+      <div class="modal" style="max-width:520px;">
+        <div class="modal-head">
+          <h2>插件自动更新 · API中转站</h2>
+          <button type="button" class="btn" data-action="close-update-modal">关闭</button>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="update-meta-grid">
+            <div><span class="muted">当前版本：</span><strong>v${esc(st?.currentVersion ?? '1.6.1')}</strong></div>
+            <div><span class="muted">最新版本：</span><strong>${st?.latestVersion ? `v${esc(st.latestVersion)}` : '尚未检查'}</strong></div>
+            <div style="grid-column:1 / -1;"><span class="muted">仓库：</span><code>${esc(st?.repo ?? 'Floatw007/antigravity-api-relay')}</code></div>
+            <div style="grid-column:1 / -1;"><span class="muted">鉴权状态：</span>${esc(sourceLabel[st?.tokenSource ?? 'none'])}${st?.maskedToken ? ` <code>${esc(st.maskedToken)}</code>` : ''}</div>
+            ${st?.lastCheckAt ? `<div style="grid-column:1 / -1;"><span class="muted">上次检查：</span>${esc(new Date(st.lastCheckAt).toLocaleString())}</div>` : ''}
+          </div>
+
+          ${st?.justUpdatedTo ? `<div class="update-inline-msg ok">已成功更新至 v${esc(st.justUpdatedTo)}，请重启一次插件生效（数据与密钥完整保留）。</div>` : ''}
+          ${st?.error ? `<div class="update-inline-msg err">${esc(st.error)}</div>` : ''}
+
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:4px;">更新日志</div>
+            ${notesHtml}
+          </div>
+
+          <form id="update-settings-form" style="display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--border-secondary);padding-top:10px;">
+            <label class="switch">
+              <input id="upd-auto-check" type="checkbox" ${st?.autoCheck !== false ? 'checked' : ''} />
+              <span>打开面板时自动检查更新（24 小时节流）</span>
+            </label>
+            <label class="switch">
+              <input id="upd-auto-update" type="checkbox" ${st?.autoUpdate ? 'checked' : ''} />
+              <span>检测到新版本时自动静默更新（校验 SHA256，重启生效）</span>
+            </label>
+            <div class="field">
+              <label for="upd-token">私有仓库只读 GitHub Token（可选，仅需 Contents: Read-only）</label>
+              <input id="upd-token" type="password" placeholder="${st?.hasSavedToken ? '留空保持已保存 Token 不变' : 'ghp_... 或 github_pat_...'}" autocomplete="off" />
+              <div class="muted" style="font-size:11px;">也支持自动读取环境变量 <code>GH_TOKEN</code> 或本机 <code>gh auth login</code> 登录态。</div>
+            </div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;">
+              ${st?.hasSavedToken ? '<button type="button" class="btn" data-action="clear-update-token">清除已保存 Token</button>' : ''}
+              <button type="submit" class="btn">保存更新设置</button>
+            </div>
+          </form>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-action="check-update-now" ${updateBusy ? 'disabled' : ''}>
+            ${updateBusy ? '处理中…' : '↻ 立即检查更新'}
+          </button>
+          <button type="button" class="btn btn-primary" data-action="apply-update" ${updateBusy || !st?.updateAvailable ? 'disabled' : ''}>
+            ${updateBusy ? '更新中…' : '⚡ 一键更新'}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function render(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -1516,6 +1647,9 @@ function render(): void {
         <span class="stat-pill">已启用 <strong>${enabledCount}/${state.providers.length}</strong></span>
         <span class="stat-pill">别名 <strong>${state.aliases.length}</strong></span>
         ${defProvider ? `<span class="stat-pill">默认 <strong>${esc(defProvider.name)}</strong></span>` : ''}
+        <button class="btn ${updateStatus?.updateAvailable ? 'btn-update-dot' : ''}" data-action="open-update-modal" title="检查插件更新与自动更新设置">
+          v${esc(updateStatus?.currentVersion ?? '1.6.1')}${updateStatus?.updateAvailable ? ' · 新版' : ''}
+        </button>
         <button class="btn" data-action="refresh">刷新</button>
         <button class="btn" data-action="import-opencode-go" ${importingOpenCodeGo ? 'disabled' : ''}>
           ${importingOpenCodeGo ? '导入中…' : '⚡ 导入 OpenCode Go'}
@@ -1524,6 +1658,7 @@ function render(): void {
       </div>
     </header>
 
+    ${renderUpdateBanner()}
     ${renderGlobalKpiStrip()}
 
     <nav class="tabs" role="tablist">
@@ -1535,6 +1670,7 @@ function render(): void {
 
     <main>${bodyHtml}</main>
     ${renderEditorModal()}
+    ${renderUpdateModal()}
   `;
 
   bindEvents();
@@ -1597,6 +1733,51 @@ function bindEvents(): void {
         if (action === 'refresh') {
           await refreshState();
           showToast('状态已刷新');
+        } else if (action === 'open-update-modal') {
+          updateModalOpen = true;
+          render();
+        } else if (action === 'close-update-modal') {
+          updateModalOpen = false;
+          render();
+        } else if (action === 'close-update-modal-backdrop') {
+          // handled by backdrop click listener below
+        } else if (action === 'dismiss-update-banner') {
+          updateBannerDismissed = true;
+          render();
+        } else if (action === 'check-update-now') {
+          updateBusy = true;
+          render();
+          try {
+            const st = await callAppTool<UpdateStatusSnapshot>('app_check_update', { force: true });
+            updateStatus = st;
+            updateBannerDismissed = false;
+            if (st.justUpdatedTo) showToast(`已自动更新至 v${st.justUpdatedTo}，请重启插件生效`);
+            else if (st.updateAvailable) showToast(`发现新版本 v${st.latestVersion}`);
+            else if (st.error) showToast(st.error, 'err');
+            else showToast(`当前已是最新版本 v${st.currentVersion}`);
+          } finally {
+            updateBusy = false;
+            render();
+          }
+        } else if (action === 'apply-update') {
+          updateBusy = true;
+          render();
+          try {
+            const st = await callAppTool<UpdateStatusSnapshot>('app_apply_update', {});
+            updateStatus = st;
+            updateBannerDismissed = false;
+            showToast(`已更新至 v${st.justUpdatedTo ?? st.currentVersion}，请在插件管理器重启一次生效`);
+          } finally {
+            updateBusy = false;
+            render();
+          }
+        } else if (action === 'clear-update-token') {
+          const st = await callAppTool<UpdateStatusSnapshot>('app_save_update_settings', {
+            clearToken: true,
+          });
+          updateStatus = st;
+          showToast('已清除保存的 GitHub Token');
+          render();
         } else if (action === 'import-opencode-go') {
           importingOpenCodeGo = true;
           render();
@@ -1909,6 +2090,38 @@ function bindEvents(): void {
   const pgPromptInput = document.getElementById('pg-prompt-input') as HTMLTextAreaElement | null;
   if (pgPromptInput) pgPromptInput.oninput = () => (pgPrompt = pgPromptInput.value);
 
+  // Update settings modal bindings
+  const updBackdrop = root.querySelector<HTMLElement>('[data-action="close-update-modal-backdrop"]');
+  if (updBackdrop) {
+    updBackdrop.onclick = (e) => {
+      if (e.target === updBackdrop) {
+        updateModalOpen = false;
+        render();
+      }
+    };
+  }
+  const updForm = document.getElementById('update-settings-form') as HTMLFormElement | null;
+  if (updForm) {
+    updForm.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const autoCheck = (document.getElementById('upd-auto-check') as HTMLInputElement).checked;
+        const autoUpdate = (document.getElementById('upd-auto-update') as HTMLInputElement).checked;
+        const tok = (document.getElementById('upd-token') as HTMLInputElement).value.trim();
+        const st = await callAppTool<UpdateStatusSnapshot>('app_save_update_settings', {
+          autoCheck,
+          autoUpdate,
+          githubToken: tok || undefined,
+        });
+        updateStatus = st;
+        showToast('自动更新设置已保存');
+        render();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err), 'err');
+      }
+    };
+  }
+
   // Modal bindings
   const form = document.getElementById('provider-form') as HTMLFormElement | null;
   if (form) {
@@ -2121,6 +2334,20 @@ async function bootstrap(): Promise<void> {
       showToast(err instanceof Error ? err.message : String(err), 'err');
       render();
     }
+  }
+
+  if (!updateCheckTriggered && updateStatus?.autoCheck !== false) {
+    updateCheckTriggered = true;
+    void callAppTool<UpdateStatusSnapshot>('app_check_update', { force: false })
+      .then((st) => {
+        if (st) {
+          updateStatus = st;
+          render();
+        }
+      })
+      .catch(() => {
+        // Silent background check failure
+      });
   }
 }
 
